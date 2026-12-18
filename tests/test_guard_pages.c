@@ -6,6 +6,7 @@
  * and in-place operation. Any 1-byte over-read or over-write triggers SIGSEGV.
  */
 
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "rnnoise.h"
@@ -18,6 +19,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 
 #define NUM_FRAMES 120
 
