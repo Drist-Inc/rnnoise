@@ -10,20 +10,34 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
 #define WARMUP_FRAMES 200
 #define BENCH_FRAMES 3000
+#define EXPECTED_FRAME_SIZE 480
 #define FRAME_DURATION_US 10000.0
 #define PI 3.14159265358979323846
 
-static double now_seconds(void) {
+static int now_seconds(double *out_sec) {
 #if defined(_WIN32)
-    return (double)clock() / (double)CLOCKS_PER_SEC;
+    LARGE_INTEGER freq, ctr;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 || !QueryPerformanceCounter(&ctr)) {
+        return -1;
+    }
+    *out_sec = (double)ctr.QuadPart / (double)freq.QuadPart;
+    return 0;
 #else
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return -1;
+    }
+    *out_sec = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return 0;
 #endif
 }
 
@@ -60,23 +74,39 @@ static double bench_arch(int arch, const float *audio, int frame_size, float *si
         exit(1);
     }
 
-    float out_buf[480];
+    float out_buf[EXPECTED_FRAME_SIZE];
     float acc = 0.0f;
 
     for (int f = 0; f < WARMUP_FRAMES; ++f) {
         acc += rnnoise_process_frame(st, out_buf, audio + (size_t)(f % BENCH_FRAMES) * (size_t)frame_size);
     }
 
-    double t0 = now_seconds();
+    double t0 = 0.0;
+    double t1 = 0.0;
+    if (now_seconds(&t0) != 0) {
+        fprintf(stderr, "[FAIL] monotonic clock failed\n");
+        rnnoise_destroy(st);
+        exit(1);
+    }
     for (int f = 0; f < BENCH_FRAMES; ++f) {
         acc += rnnoise_process_frame(st, out_buf, audio + (size_t)f * (size_t)frame_size);
         acc += out_buf[0] * 1e-6f;
     }
-    double t1 = now_seconds();
+    if (now_seconds(&t1) != 0) {
+        fprintf(stderr, "[FAIL] monotonic clock failed\n");
+        rnnoise_destroy(st);
+        exit(1);
+    }
 
     *sink_out = acc;
     rnnoise_destroy(st);
-    return (t1 - t0) * 1e6 / (double)BENCH_FRAMES;
+
+    double elapsed_us = (t1 - t0) * 1e6;
+    if (!isfinite(elapsed_us) || elapsed_us <= 0.0) {
+        fprintf(stderr, "[FAIL] invalid benchmark duration: %f us\n", elapsed_us);
+        exit(1);
+    }
+    return elapsed_us / (double)BENCH_FRAMES;
 }
 
 int main(int argc, char **argv) {
@@ -91,6 +121,10 @@ int main(int argc, char **argv) {
     }
 
     const int frame_size = rnnoise_get_frame_size();
+    if (frame_size != EXPECTED_FRAME_SIZE) {
+        fprintf(stderr, "[FAIL] Expected frame size %d, got %d\n", EXPECTED_FRAME_SIZE, frame_size);
+        return 1;
+    }
     const unsigned int supported_mask = rnnoise_test_get_supported_mask();
 
     float *audio = (float *)malloc((size_t)BENCH_FRAMES * (size_t)frame_size * sizeof(float));
@@ -136,28 +170,34 @@ int main(int argc, char **argv) {
     }
 
     int failed = 0;
+    int comparisons = 0;
     if (assert_speedup) {
-        if ((supported_mask & (1u << RNNOISE_ARCH_SSE4_1)) && us_per_frame[1] > 0.0) {
+        if (supported_mask & (1u << RNNOISE_ARCH_SSE4_1)) {
+            comparisons++;
             double sse_vs_c = us_per_frame[0] / us_per_frame[1];
-            if (sse_vs_c < 1.10) {
+            if (!isfinite(sse_vs_c) || sse_vs_c < 1.10) {
                 fprintf(stderr, "[FAIL] Speedup gate: SSE4.1 vs C = %.2fx (< 1.10x)\n", sse_vs_c);
                 failed = 1;
             }
         }
-        if ((supported_mask & (1u << RNNOISE_ARCH_AVX2)) && us_per_frame[2] > 0.0) {
+        if (supported_mask & (1u << RNNOISE_ARCH_AVX2)) {
+            comparisons++;
             double avx2_vs_c = us_per_frame[0] / us_per_frame[2];
             double avx2_vs_sse = us_per_frame[1] / us_per_frame[2];
-            if (avx2_vs_c < 1.35 || avx2_vs_sse < 1.05) {
+            if (!isfinite(avx2_vs_c) || !isfinite(avx2_vs_sse) ||
+                avx2_vs_c < 1.35 || avx2_vs_sse < 1.05) {
                 fprintf(stderr, "[FAIL] Speedup gate: AVX2+FMA vs C = %.2fx, vs SSE4.1 = %.2fx\n",
                         avx2_vs_c, avx2_vs_sse);
                 failed = 1;
             }
         }
         for (int a = RNNOISE_ARCH_AVX_VNNI; a <= RNNOISE_ARCH_AVX512_VNNI; ++a) {
-            if ((supported_mask & (1u << a)) && us_per_frame[a] > 0.0 && us_per_frame[2] > 0.0) {
+            if ((supported_mask & (1u << a)) && (supported_mask & (1u << RNNOISE_ARCH_AVX2))) {
+                comparisons++;
                 double vnni_vs_c = us_per_frame[0] / us_per_frame[a];
                 double vnni_vs_avx2 = us_per_frame[2] / us_per_frame[a];
-                if (vnni_vs_c < 1.35 || vnni_vs_avx2 < 0.95) {
+                if (!isfinite(vnni_vs_c) || !isfinite(vnni_vs_avx2) ||
+                    vnni_vs_c < 1.35 || vnni_vs_avx2 < 0.95) {
                     fprintf(stderr, "[FAIL] Speedup gate: %s vs C = %.2fx, vs AVX2 = %.2fx\n",
                             names[a], vnni_vs_c, vnni_vs_avx2);
                     failed = 1;
@@ -165,7 +205,12 @@ int main(int argc, char **argv) {
             }
         }
         if (!failed) {
-            printf("\n[PASS] bench_rnnoise: SIMD speedup regression gate verified.\n");
+            if (comparisons == 0) {
+                printf("\n[SKIP] bench_rnnoise: single-backend target, no SIMD speedup comparison available.\n");
+            } else {
+                printf("\n[PASS] bench_rnnoise: SIMD speedup regression gate verified (%d comparisons).\n",
+                       comparisons);
+            }
         }
     }
 

@@ -2,7 +2,7 @@
  *
  * Arch indices match OPUS_ARCHMASK (7) in src/cpu_support.h:
  *   0: baseline (SSE2 on x86_64)
- *   1: SSE4.1
+ *   1: SSSE3 + SSE4.1
  *   2: AVX2 + FMA (with OSXSAVE + XCR0[2:1] == 0x6 verification)
  *   3: AVX2 + FMA + AVX-VNNI (VEX vpdpbusds, CPUID(7,1).EAX[4])
  *   4: AVX2 + FMA + AVX-512-VNNI (EVEX+VL vpdpbusds, XCR0[7:5,2:1] == 0xE6)
@@ -54,11 +54,25 @@ static unsigned long long rnn_xgetbv0(void) {
 #endif
 }
 
-static unsigned int rnn_detect_x86_mask_uncached(void) {
+static unsigned int rnn_compiled_x86_mask(void) {
+    unsigned int mask = (1u << 0) | (1u << 1) | (1u << 2);
+#ifdef RNN_HAVE_AVX_VNNI
+    mask |= (1u << 3);
+#endif
+#ifdef RNN_HAVE_AVX512_VNNI
+    mask |= (1u << 4);
+#endif
+    return mask;
+}
+
+/* Pure, lock-free CPU feature probe with zero mutable shared state
+ * (called only during rnnoise_init(), never on the per-frame hot path). */
+static unsigned int rnn_detect_x86_mask(void) {
     unsigned int mask = (1u << 0); /* SSE2 baseline always available on x86_64 */
     unsigned int info[4] = {0, 0, 0, 0};
     unsigned int max_leaf = 0;
     unsigned int ecx1 = 0;
+    int has_ssse3 = 0;
     int has_sse41 = 0;
     int has_fma = 0;
     int has_osxsave = 0;
@@ -73,8 +87,10 @@ static unsigned int rnn_detect_x86_mask_uncached(void) {
     rnn_cpuid_count(1, 0, info);
     ecx1 = info[2];
 
+    /* nnet_sse4_1.c uses both SSSE3 (pmaddubsw) and SSE4.1 instructions. */
+    has_ssse3 = (ecx1 & (1u << 9)) != 0;
     has_sse41 = (ecx1 & (1u << 19)) != 0;
-    if (!has_sse41) {
+    if (!has_ssse3 || !has_sse41) {
         return mask;
     }
     mask |= (1u << 1);
@@ -121,18 +137,6 @@ static unsigned int rnn_detect_x86_mask_uncached(void) {
     return mask;
 }
 
-static unsigned int rnn_detect_x86_mask(void) {
-    /* CPU features are immutable for the lifetime of the process; benign race
-     * on first write produces the exact same non-zero bitmask on every thread. */
-    static volatile unsigned int cached_mask = 0;
-    unsigned int m = cached_mask;
-    if (m == 0) {
-        m = rnn_detect_x86_mask_uncached();
-        cached_mask = m;
-    }
-    return m;
-}
-
 static int rnn_best_arch_from_mask(unsigned int mask) {
     if (mask & (1u << 4)) {
         return 4;
@@ -154,13 +158,33 @@ static int rnn_detect_x86_arch(void) {
 }
 
 #ifdef RNNOISE_ENABLE_TEST_HOOKS
-static volatile int g_rnnoise_arch_override = -1;
+static int g_rnnoise_arch_override = -1;
+
+static int rnn_load_override(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&g_rnnoise_arch_override, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+    return (int)InterlockedCompareExchange((volatile long *)&g_rnnoise_arch_override, 0, 0);
+#else
+    return g_rnnoise_arch_override;
+#endif
+}
+
+static void rnn_store_override(int val) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_store_n(&g_rnnoise_arch_override, val, __ATOMIC_RELAXED);
+#elif defined(_MSC_VER)
+    InterlockedExchange((volatile long *)&g_rnnoise_arch_override, (long)val);
+#else
+    g_rnnoise_arch_override = val;
+#endif
+}
 
 RNNOISE_EXPORT void rnnoise_test_set_arch_override(int arch) {
-    if (arch >= 0 && arch <= 4) {
-        g_rnnoise_arch_override = arch;
+    if (arch >= 0 && arch <= 4 && (rnn_detect_x86_mask() & (1u << arch)) != 0) {
+        rnn_store_override(arch);
     } else {
-        g_rnnoise_arch_override = -1;
+        rnn_store_override(-1);
     }
 }
 
@@ -172,6 +196,10 @@ RNNOISE_EXPORT unsigned int rnnoise_test_get_supported_mask(void) {
     return rnn_detect_x86_mask();
 }
 
+RNNOISE_EXPORT unsigned int rnnoise_test_get_compiled_mask(void) {
+    return rnn_compiled_x86_mask();
+}
+
 RNNOISE_EXPORT int rnnoise_test_get_active_arch(void) {
     return rnn_select_arch();
 }
@@ -179,7 +207,7 @@ RNNOISE_EXPORT int rnnoise_test_get_active_arch(void) {
 
 int rnn_select_arch(void) {
 #ifdef RNNOISE_ENABLE_TEST_HOOKS
-    int override_arch = g_rnnoise_arch_override;
+    int override_arch = rnn_load_override();
     if (override_arch >= 0) {
         return override_arch;
     }

@@ -1,4 +1,5 @@
-/* Layer 4a: Runtime CPU detection (RTCD) and backend dispatch verification. */
+/* Layer 4a: Runtime CPU detection (RTCD), cold-start thread safety,
+ * and backend dispatch verification. */
 
 #include "rnnoise.h"
 #include "rnnoise_test_hooks.h"
@@ -7,6 +8,85 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(RNNOISE_HAVE_THREADS) && !defined(_WIN32)
+#include <pthread.h>
+#define USE_PTHREADS 1
+#endif
+
+#ifdef USE_PTHREADS
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int arrived;
+    int target;
+    int failed;
+} ColdStartGate;
+
+static void *cold_start_worker(void *arg) {
+    ColdStartGate *g = (ColdStartGate *)arg;
+    pthread_mutex_lock(&g->mu);
+    g->arrived++;
+    if (g->arrived >= g->target) {
+        pthread_cond_broadcast(&g->cv);
+    } else {
+        while (g->arrived < g->target) {
+            pthread_cond_wait(&g->cv, &g->mu);
+        }
+    }
+    pthread_mutex_unlock(&g->mu);
+
+    DenoiseState *st = rnnoise_create(NULL);
+    if (!st) {
+        pthread_mutex_lock(&g->mu);
+        g->failed = 1;
+        pthread_mutex_unlock(&g->mu);
+        return NULL;
+    }
+    rnnoise_destroy(st);
+    return NULL;
+}
+
+static int test_cold_start_thread_safety(void) {
+    ColdStartGate gate;
+    pthread_t threads[4];
+    int created = 0;
+
+    pthread_mutex_init(&gate.mu, NULL);
+    pthread_cond_init(&gate.cv, NULL);
+    gate.arrived = 0;
+    gate.target = 4;
+    gate.failed = 0;
+
+    for (int i = 0; i < 4; ++i) {
+        if (pthread_create(&threads[i], NULL, cold_start_worker, &gate) != 0) {
+            pthread_mutex_lock(&gate.mu);
+            gate.target = created;
+            gate.failed = 1;
+            pthread_cond_broadcast(&gate.cv);
+            pthread_mutex_unlock(&gate.mu);
+            break;
+        }
+        created++;
+    }
+
+    int join_err = 0;
+    for (int i = 0; i < created; ++i) {
+        if (pthread_join(threads[i], NULL) != 0) {
+            join_err = 1;
+        }
+    }
+
+    pthread_cond_destroy(&gate.cv);
+    pthread_mutex_destroy(&gate.mu);
+
+    if (gate.failed || join_err || created != 4) {
+        fprintf(stderr, "[FAIL] Cold-start concurrent rnnoise_create() failed\n");
+        return 1;
+    }
+    return 0;
+}
+#endif
 
 #if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
 static int cpuinfo_has_flag(const char *flag) {
@@ -67,6 +147,13 @@ static const char *arch_name(int arch) {
 }
 
 int main(void) {
+#ifdef USE_PTHREADS
+    /* Run BEFORE any single-threaded RTCD call so TSan catches cold-start races. */
+    if (test_cold_start_thread_safety() != 0) {
+        return 1;
+    }
+#endif
+
     int frame_size = rnnoise_get_frame_size();
     if (frame_size != 480) {
         fprintf(stderr, "[FAIL] Expected frame size 480, got %d\n", frame_size);
@@ -76,9 +163,10 @@ int main(void) {
     rnnoise_test_set_arch_override(RNNOISE_ARCH_AUTO);
     int detected = rnnoise_test_get_detected_arch();
     unsigned int supported_mask = rnnoise_test_get_supported_mask();
+    unsigned int compiled_mask = rnnoise_test_get_compiled_mask();
     int active = rnnoise_test_get_active_arch();
-    printf("Detected RTCD arch: %d (%s), supported_mask=0x%x\n",
-           detected, arch_name(detected), supported_mask);
+    printf("Detected RTCD arch: %d (%s), supported_mask=0x%x, compiled_mask=0x%x\n",
+           detected, arch_name(detected), supported_mask, compiled_mask);
 
     if (detected != active) {
         fprintf(stderr, "[FAIL] active arch (%d) != detected arch (%d) in AUTO mode\n",
@@ -92,7 +180,26 @@ int main(void) {
         return 1;
     }
 
+    if ((supported_mask & ~compiled_mask) != 0) {
+        fprintf(stderr, "[FAIL] supported_mask=0x%x contains uncompiled arch bits (compiled=0x%x)\n",
+                supported_mask, compiled_mask);
+        return 1;
+    }
+
+    /* Verify unsupported overrides are rejected (fall back to AUTO). */
+    for (int arch = 0; arch < RNNOISE_ARCH_COUNT; ++arch) {
+        if ((supported_mask & (1u << arch)) == 0) {
+            rnnoise_test_set_arch_override(arch);
+            if (rnnoise_test_get_active_arch() != detected) {
+                fprintf(stderr, "[FAIL] Unsupported arch override %d was not rejected\n", arch);
+                return 1;
+            }
+        }
+    }
+    rnnoise_test_set_arch_override(RNNOISE_ARCH_AUTO);
+
 #if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+    int has_ssse3 = cpuinfo_has_flag("ssse3");
     int has_sse41 = cpuinfo_has_flag("sse4_1");
     int has_avx2 = cpuinfo_has_flag("avx2");
     int has_fma = cpuinfo_has_flag("fma");
@@ -102,25 +209,32 @@ int main(void) {
     int has_avx512_vnni = cpuinfo_has_flag("avx512_vnni");
 
     if (has_sse41 >= 0) {
-        int expected_min = 0;
-        if (has_sse41 == 1) {
-            expected_min = 1;
+        unsigned int expected_mask = (1u << RNNOISE_ARCH_C);
+        if (has_ssse3 == 1 && has_sse41 == 1) {
+            expected_mask |= (1u << RNNOISE_ARCH_SSE4_1);
             if (has_avx2 == 1 && has_fma == 1) {
-                expected_min = 2;
+                expected_mask |= (1u << RNNOISE_ARCH_AVX2);
+                if (has_avx_vnni == 1 && (compiled_mask & (1u << RNNOISE_ARCH_AVX_VNNI))) {
+                    expected_mask |= (1u << RNNOISE_ARCH_AVX_VNNI);
+                }
+                if (has_avx512f == 1 && has_avx512vl == 1 && has_avx512_vnni == 1 &&
+                    (compiled_mask & (1u << RNNOISE_ARCH_AVX512_VNNI))) {
+                    expected_mask |= (1u << RNNOISE_ARCH_AVX512_VNNI);
+                }
             }
         }
-        int expected_max = expected_min;
-        if (expected_min == 2) {
-            if (has_avx_vnni == 1) {
-                expected_max = 3;
-            }
-            if (has_avx512f == 1 && has_avx512vl == 1 && has_avx512_vnni == 1) {
-                expected_max = 4;
+        int expected_best = 0;
+        for (int a = RNNOISE_ARCH_COUNT - 1; a >= 0; --a) {
+            if (expected_mask & (1u << a)) {
+                expected_best = a;
+                break;
             }
         }
-        if (detected < expected_min || detected > expected_max) {
-            fprintf(stderr, "[FAIL] RTCD detected=%d (%s) outside expected [%d..%d] from /proc/cpuinfo\n",
-                    detected, arch_name(detected), expected_min, expected_max);
+        if (supported_mask != expected_mask || detected != expected_best) {
+            fprintf(stderr,
+                    "[FAIL] RTCD mask=0x%x detected=%d (%s) != /proc/cpuinfo expected mask=0x%x best=%d (%s)\n",
+                    supported_mask, detected, arch_name(detected),
+                    expected_mask, expected_best, arch_name(expected_best));
             return 1;
         }
     }
@@ -165,6 +279,6 @@ int main(void) {
         return 1;
     }
 
-    printf("[PASS] test_rtcd: RTCD detection and backend overrides verified.\n");
+    printf("[PASS] test_rtcd: cold-start thread safety, RTCD mask, and overrides verified.\n");
     return 0;
 }

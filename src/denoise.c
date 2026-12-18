@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <limits.h>
 #include "kiss_fft.h"
 #include "common.h"
 #include "denoise.h"
@@ -234,6 +235,7 @@ struct RNNModel {
 
 RNNModel *rnnoise_model_from_buffer(const void *ptr, int len) {
   RNNModel *model;
+  if (ptr == NULL || len <= 0) return NULL;
   model = malloc(sizeof(*model));
   if (model == NULL) return NULL;
   model->file = NULL;
@@ -245,14 +247,12 @@ RNNModel *rnnoise_model_from_buffer(const void *ptr, int len) {
 
 RNNModel *rnnoise_model_from_filename(const char *filename) {
   RNNModel *model;
-  FILE *f = fopen(filename, "rb");
+  FILE *f;
+  if (filename == NULL) return NULL;
+  f = fopen(filename, "rb");
   if (f == NULL) return NULL;
   model = rnnoise_model_from_file(f);
-  if (model == NULL) {
-    fclose(f);
-    return NULL;
-  }
-  model->file = f;
+  fclose(f);
   return model;
 }
 
@@ -262,7 +262,7 @@ RNNModel *rnnoise_model_from_file(FILE *f) {
   if (f == NULL) return NULL;
   if (fseek(f, 0, SEEK_END) != 0) return NULL;
   blob_len = ftell(f);
-  if (blob_len <= 0) return NULL;
+  if (blob_len <= 0 || blob_len > INT_MAX) return NULL;
   if (fseek(f, 0, SEEK_SET) != 0) return NULL;
 
   model = malloc(sizeof(*model));
@@ -295,10 +295,11 @@ int rnnoise_get_frame_size(void) {
 }
 
 int rnnoise_init(DenoiseState *st, RNNModel *model) {
+  if (st == NULL) return -1;
   memset(st, 0, sizeof(*st));
 #if !TRAINING
   if (model != NULL) {
-    WeightArray *list;
+    WeightArray *list = NULL;
     int ret = 1;
     parse_weights(&list, model->blob ? model->blob : model->const_blob, model->blob_len);
     if (list != NULL) {
@@ -324,6 +325,7 @@ DenoiseState *rnnoise_create(RNNModel *model) {
   int ret;
   DenoiseState *st;
   st = malloc(rnnoise_get_size());
+  if (st == NULL) return NULL;
   ret = rnnoise_init(st, model);
   if (ret != 0) {
     free(st);

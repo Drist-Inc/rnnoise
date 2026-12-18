@@ -104,6 +104,12 @@ typedef struct {
 #define compute_linear_avx2 rnn_compute_linear_avx2
 #define compute_activation_avx2 rnn_compute_activation_avx2
 #define compute_conv2d_avx2 rnn_compute_conv2d_avx2
+#define compute_linear_avx_vnni rnn_compute_linear_avx_vnni
+#define compute_activation_avx_vnni rnn_compute_activation_avx_vnni
+#define compute_conv2d_avx_vnni rnn_compute_conv2d_avx_vnni
+#define compute_linear_avx512_vnni rnn_compute_linear_avx512_vnni
+#define compute_activation_avx512_vnni rnn_compute_activation_avx512_vnni
+#define compute_conv2d_avx512_vnni rnn_compute_conv2d_avx512_vnni
 
 
 void compute_generic_dense(const LinearLayer *layer, float *output, const float *input, int activation, int arch);

@@ -1,14 +1,19 @@
 cmake_minimum_required(VERSION 3.21)
 
+if(POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+
 project(rnnoise VERSION 0.2.0 LANGUAGES C)
 
 include(FetchContent)
-include(CheckCCompilerFlag)
+include(CheckCSourceCompiles)
 
 option(RNNOISE_BUILD_TESTS "Build RNNoise SIMD validation tests" ${PROJECT_IS_TOP_LEVEL})
 option(RNNOISE_BUILD_BENCH "Build RNNoise SIMD micro-benchmark" ${PROJECT_IS_TOP_LEVEL})
 option(RNNOISE_ENABLE_TEST_HOOKS "Enable runtime architecture override hooks for testing" OFF)
 option(RNNOISE_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(RNNOISE_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 
 set(RNNOISE_MODEL_DIR "" CACHE PATH "Optional directory containing pre-extracted rnnoise_data.c and rnnoise_data.h")
 set(RNNOISE_MODEL_SHA256
@@ -25,19 +30,18 @@ else()
 endif()
 
 if(RNNOISE_MODEL_DIR)
-    if(EXISTS "${RNNOISE_MODEL_DIR}/rnnoise_data.c")
+    if(EXISTS "${RNNOISE_MODEL_DIR}/rnnoise_data.c" AND EXISTS "${RNNOISE_MODEL_DIR}/rnnoise_data.h")
         set(_rnnoise_model_src_dir "${RNNOISE_MODEL_DIR}")
-    elseif(EXISTS "${RNNOISE_MODEL_DIR}/src/rnnoise_data.c")
+    elseif(EXISTS "${RNNOISE_MODEL_DIR}/src/rnnoise_data.c" AND EXISTS "${RNNOISE_MODEL_DIR}/src/rnnoise_data.h")
         set(_rnnoise_model_src_dir "${RNNOISE_MODEL_DIR}/src")
     else()
-        message(FATAL_ERROR "RNNOISE_MODEL_DIR does not contain rnnoise_data.c: ${RNNOISE_MODEL_DIR}")
+        message(FATAL_ERROR "RNNOISE_MODEL_DIR does not contain rnnoise_data.c and rnnoise_data.h: ${RNNOISE_MODEL_DIR}")
     endif()
 else()
     FetchContent_Declare(
         rnnoise_model
         URL "${RNNOISE_MODEL_URL}"
         URL_HASH "SHA256=${RNNOISE_MODEL_SHA256}"
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(rnnoise_model)
     set(_rnnoise_model_src_dir "${rnnoise_model_SOURCE_DIR}/src")
@@ -109,9 +113,9 @@ if(_rnnoise_is_x86_64)
 
     if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
-            COMPILE_OPTIONS "/clang:-msse4.1")
+            COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mssse3;/clang:-msse4.1")
         set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
-            COMPILE_OPTIONS "/clang:-mavx2;/clang:-mfma")
+            COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mavx2;/clang:-mfma")
     elseif(MSVC)
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
             COMPILE_DEFINITIONS "OPUS_X86_MAY_HAVE_SSE4_1")
@@ -119,26 +123,52 @@ if(_rnnoise_is_x86_64)
             COMPILE_OPTIONS "/arch:AVX2"
             COMPILE_DEFINITIONS "__FMA__")
     else()
+        # Pin portable x86-64 baseline on the library so inherited -march=native
+        # or -march=znver* flags from parent projects cannot leak higher ISAs
+        # into baseline/RTCD objects or cross-contaminate VEX/EVEX backends.
+        target_compile_options(rnnoise PRIVATE -march=x86-64)
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
-            COMPILE_OPTIONS "-msse4.1")
+            COMPILE_OPTIONS "-march=x86-64;-mssse3;-msse4.1;-mno-sse4.2;-mno-avx;-mno-fma")
         set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
-            COMPILE_OPTIONS "-mavx2;-mfma")
+            COMPILE_OPTIONS "-march=x86-64;-mavx2;-mfma;-mno-avx512f")
 
-        check_c_compiler_flag("-mavx2 -mfma -mavxvnni" RNNOISE_CC_HAS_AVX_VNNI)
+        set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavxvnni -mno-avx512f")
+        check_c_source_compiles("
+            #include <immintrin.h>
+            #if !defined(__AVX2__) || !defined(__AVXVNNI__) || defined(__AVX512F__)
+            #error missing AVX-VNNI
+            #endif
+            __m256i f(__m256i a, __m256i b, __m256i c) {
+                return _mm256_dpbusds_epi32(a, b, c);
+            }
+            int main(void) { return 0; }
+        " RNNOISE_CC_HAS_AVX_VNNI)
+        set(CMAKE_REQUIRED_FLAGS "")
         if(RNNOISE_CC_HAS_AVX_VNNI)
             target_sources(rnnoise PRIVATE src/x86/nnet_avx_vnni.c)
             target_compile_definitions(rnnoise PRIVATE RNN_HAVE_AVX_VNNI)
             set_source_files_properties(src/x86/nnet_avx_vnni.c PROPERTIES
-                COMPILE_OPTIONS "-mavx2;-mfma;-mavxvnni")
+                COMPILE_OPTIONS "-march=x86-64;-mavx2;-mfma;-mavxvnni;-mno-avx512f")
             set(_rnnoise_have_avx_vnni TRUE)
         endif()
 
-        check_c_compiler_flag("-mavx2 -mfma -mavx512f -mavx512vl -mavx512vnni" RNNOISE_CC_HAS_AVX512_VNNI)
+        set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavx512f -mavx512vl -mavx512vnni -mno-avxvnni")
+        check_c_source_compiles("
+            #include <immintrin.h>
+            #if !defined(__AVX2__) || !defined(__AVX512VNNI__) || !defined(__AVX512VL__) || defined(__AVXVNNI__)
+            #error missing AVX-512-VNNI
+            #endif
+            __m256i f(__m256i a, __m256i b, __m256i c) {
+                return _mm256_dpbusds_epi32(a, b, c);
+            }
+            int main(void) { return 0; }
+        " RNNOISE_CC_HAS_AVX512_VNNI)
+        set(CMAKE_REQUIRED_FLAGS "")
         if(RNNOISE_CC_HAS_AVX512_VNNI)
             target_sources(rnnoise PRIVATE src/x86/nnet_avx512_vnni.c)
             target_compile_definitions(rnnoise PRIVATE RNN_HAVE_AVX512_VNNI)
             set_source_files_properties(src/x86/nnet_avx512_vnni.c PROPERTIES
-                COMPILE_OPTIONS "-mavx2;-mfma;-mavx512f;-mavx512vl;-mavx512vnni")
+                COMPILE_OPTIONS "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mavx512vnni;-mno-avxvnni")
             set(_rnnoise_have_avx512_vnni TRUE)
         endif()
     endif()
@@ -178,6 +208,9 @@ else()
 endif()
 
 set(_rnnoise_san_flags "")
+if(RNNOISE_ENABLE_SANITIZERS AND RNNOISE_ENABLE_TSAN)
+    message(FATAL_ERROR "RNNOISE_ENABLE_SANITIZERS and RNNOISE_ENABLE_TSAN are mutually exclusive")
+endif()
 if(RNNOISE_ENABLE_SANITIZERS)
     if(MSVC)
         message(FATAL_ERROR "RNNOISE_ENABLE_SANITIZERS is only supported on GCC/Clang")
@@ -186,6 +219,14 @@ if(RNNOISE_ENABLE_SANITIZERS)
     target_compile_options(rnnoise PRIVATE ${_rnnoise_san_flags})
     target_link_options(rnnoise PUBLIC ${_rnnoise_san_flags})
     message(STATUS "RNNoise Sanitizers: ASan + UBSan enabled")
+elseif(RNNOISE_ENABLE_TSAN)
+    if(MSVC)
+        message(FATAL_ERROR "RNNOISE_ENABLE_TSAN is only supported on GCC/Clang")
+    endif()
+    set(_rnnoise_san_flags -fsanitize=thread -fno-omit-frame-pointer)
+    target_compile_options(rnnoise PRIVATE ${_rnnoise_san_flags})
+    target_link_options(rnnoise PUBLIC ${_rnnoise_san_flags})
+    message(STATUS "RNNoise Sanitizers: TSan enabled")
 endif()
 
 if(RNNOISE_BUILD_TESTS)
@@ -194,6 +235,10 @@ if(RNNOISE_BUILD_TESTS)
 
     add_executable(test_rtcd tests/test_rtcd.c)
     target_link_libraries(test_rtcd PRIVATE rnnoise::rnnoise)
+    if(Threads_FOUND)
+        target_link_libraries(test_rtcd PRIVATE Threads::Threads)
+        target_compile_definitions(test_rtcd PRIVATE RNNOISE_HAVE_THREADS=1)
+    endif()
     target_include_directories(test_rtcd PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     set_target_properties(test_rtcd PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
     if(_rnnoise_san_flags)
@@ -225,9 +270,14 @@ if(RNNOISE_BUILD_TESTS)
         add_test(NAME rnnoise_guard_pages COMMAND test_guard_pages)
     endif()
 
-    if((_rnnoise_is_x86_64 OR _rnnoise_is_arm64) AND UNIX AND NOT APPLE AND NOT RNNOISE_ENABLE_SANITIZERS)
+    if((_rnnoise_is_x86_64 OR _rnnoise_is_arm64) AND UNIX AND NOT APPLE
+            AND NOT RNNOISE_ENABLE_SANITIZERS AND NOT RNNOISE_ENABLE_TSAN)
         find_package(Python3 COMPONENTS Interpreter)
-        find_program(OBJDUMP_EXECUTABLE objdump)
+        if(CMAKE_OBJDUMP)
+            set(OBJDUMP_EXECUTABLE "${CMAKE_OBJDUMP}")
+        else()
+            find_program(OBJDUMP_EXECUTABLE objdump)
+        endif()
         if(Python3_FOUND AND OBJDUMP_EXECUTABLE)
             set(_isa_args
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_isa.py"

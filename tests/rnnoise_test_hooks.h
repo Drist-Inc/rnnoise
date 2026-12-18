@@ -16,6 +16,7 @@ extern "C" {
 void rnnoise_test_set_arch_override(int arch);
 int rnnoise_test_get_detected_arch(void);
 unsigned int rnnoise_test_get_supported_mask(void);
+unsigned int rnnoise_test_get_compiled_mask(void);
 int rnnoise_test_get_active_arch(void);
 
 #ifdef __cplusplus

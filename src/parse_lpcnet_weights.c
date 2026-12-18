@@ -28,6 +28,9 @@
 #include "config.h"
 #endif
 
+#include <limits.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include "nnet.h"
@@ -35,19 +38,28 @@
 #define SPARSE_BLOCK_SIZE 32
 
 static int parse_record(const void **data, int *len, WeightArray *array) {
-  WeightHead *h = (WeightHead *)*data;
+  WeightHead h;
+  const unsigned char *base;
+  const unsigned char *payload;
   if (*len < WEIGHT_BLOCK_SIZE) return -1;
-  if (h->block_size < h->size) return -1;
-  if (h->block_size > *len-WEIGHT_BLOCK_SIZE) return -1;
-  if (h->name[sizeof(h->name)-1] != 0) return -1;
-  if (h->size < 0) return -1;
-  array->name = h->name;
-  array->type = h->type;
-  array->size = h->size;
-  array->data = (void*)((unsigned char*)(*data)+WEIGHT_BLOCK_SIZE);
+  base = (const unsigned char *)(*data);
+  memcpy(&h, base, sizeof(h));
+  if (h.size < 0) return -1;
+  if (h.block_size < h.size) return -1;
+  if (h.block_size > *len - WEIGHT_BLOCK_SIZE) return -1;
+  if (h.name[sizeof(h.name)-1] != 0) return -1;
+  payload = base + WEIGHT_BLOCK_SIZE;
+  if ((h.type == WEIGHT_TYPE_float || h.type == WEIGHT_TYPE_int) &&
+      (((uintptr_t)payload & 3u) != 0)) {
+    return -1;
+  }
+  array->name = (const char *)(base + offsetof(WeightHead, name));
+  array->type = h.type;
+  array->size = h.size;
+  array->data = payload;
 
-  *data = (void*)((unsigned char*)*data + h->block_size+WEIGHT_BLOCK_SIZE);
-  *len -= h->block_size+WEIGHT_BLOCK_SIZE;
+  *data = (const void *)(payload + h.block_size);
+  *len -= h.block_size + WEIGHT_BLOCK_SIZE;
   return array->size;
 }
 
@@ -55,7 +67,12 @@ int parse_weights(WeightArray **list, const void *data, int len)
 {
   int nb_arrays=0;
   int capacity=20;
-  *list = calloc(capacity*sizeof(WeightArray), 1);
+  if (data == NULL || len <= 0) {
+    *list = NULL;
+    return -1;
+  }
+  *list = calloc((size_t)capacity, sizeof(WeightArray));
+  if (*list == NULL) return -1;
   while (len > 0) {
     int ret;
     WeightArray array = {NULL, 0, 0, 0};
@@ -63,8 +80,21 @@ int parse_weights(WeightArray **list, const void *data, int len)
     if (ret > 0) {
       if (nb_arrays+1 >= capacity) {
         /* Make sure there's room for the ending NULL element too. */
-        capacity = capacity*3/2;
-        *list = realloc(*list, capacity*sizeof(WeightArray));
+        int new_capacity = capacity*3/2;
+        WeightArray *tmp;
+        if (new_capacity <= capacity) {
+          free(*list);
+          *list = NULL;
+          return -1;
+        }
+        tmp = realloc(*list, (size_t)new_capacity*sizeof(WeightArray));
+        if (tmp == NULL) {
+          free(*list);
+          *list = NULL;
+          return -1;
+        }
+        *list = tmp;
+        capacity = new_capacity;
       }
       (*list)[nb_arrays++] = array;
     } else {
@@ -73,7 +103,7 @@ int parse_weights(WeightArray **list, const void *data, int len)
       return -1;
     }
   }
-  (*list)[nb_arrays].name=NULL;
+  memset(&(*list)[nb_arrays], 0, sizeof(WeightArray));
   return nb_arrays;
 }
 
@@ -100,20 +130,24 @@ static const void *find_idx_check(const WeightArray *arrays, const char *name, i
   const int *idx;
   const WeightArray *a = find_array_entry(arrays, name);
   *total_blocks = 0;
-  if (a == NULL) return NULL;
-  idx = a->data;
-  remain = a->size/sizeof(int);
+  if (a == NULL || a->name == NULL || a->data == NULL) return NULL;
+  if (a->size <= 0 || (a->size % (int)sizeof(int)) != 0) return NULL;
+  if (nb_in < 4 || nb_out <= 0 || (nb_out % 8) != 0) return NULL;
+  idx = (const int *)a->data;
+  remain = a->size / (int)sizeof(int);
   while (remain > 0) {
     int nb_blocks;
     int i;
+    if (nb_out < 8) return NULL;
     nb_blocks = *idx++;
-    if (remain < nb_blocks+1) return NULL;
+    if (nb_blocks < 0 || nb_blocks > remain - 1) return NULL;
     for (i=0;i<nb_blocks;i++) {
       int pos = *idx++;
-      if (pos+3 >= nb_in || (pos&0x3)) return NULL;
+      if (pos < 0 || pos > nb_in - 4 || (pos & 0x3)) return NULL;
     }
+    if (*total_blocks > (INT_MAX / SPARSE_BLOCK_SIZE) - nb_blocks) return NULL;
     nb_out -= 8;
-    remain -= nb_blocks+1;
+    remain -= nb_blocks + 1;
     *total_blocks += nb_blocks;
   }
   if (nb_out != 0) return NULL;

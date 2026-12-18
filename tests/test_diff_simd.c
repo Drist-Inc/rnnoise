@@ -8,8 +8,8 @@
  *   - subnormals / denormals (+-1e-40f, +-1e-38f)
  *   - full-scale / clipping / overdrive (+-32768.0f, +-65536.0f, +-1e6f)
  *
- * Also validates rnnoise_model_from_buffer() negative/corrupt input handling
- * and multi-threaded concurrent DenoiseState execution.
+ * Also validates rnnoise_model_from_buffer() / rnnoise_model_from_filename()
+ * error handling and multi-threaded concurrent DenoiseState execution.
  */
 
 #include "rnnoise.h"
@@ -28,6 +28,7 @@
 
 #define NUM_FRAMES 720
 #define RESET_FRAME 550
+#define EXPECTED_FRAME_SIZE 480
 #define PI 3.14159265358979323846
 
 typedef struct {
@@ -52,6 +53,7 @@ static float rand_unit(uint32_t *state) {
 
 static void generate_corpus(float *frames, int num_frames, int frame_size) {
     uint32_t rng = 0xCAFEBABEu;
+    double voice_phase = 0.0;
     for (int f = 0; f < num_frames; ++f) {
         float *buf = frames + (size_t)f * (size_t)frame_size;
         for (int i = 0; i < frame_size; ++i) {
@@ -81,13 +83,14 @@ static void generate_corpus(float *frames, int num_frames, int frame_size) {
                 /* White noise */
                 s = rand_unit(&rng) * 8000.0f;
             } else if (f < 500) {
-                /* Speech-like modulated harmonic signal + background noise */
+                /* Speech-like modulated harmonic signal (integrated phase) + noise */
                 double env = 0.5 + 0.5 * sin(2.0 * PI * 4.5 * t);
                 double f0 = 150.0 + 30.0 * sin(2.0 * PI * 1.8 * t);
-                double voice = 0.55 * sin(2.0 * PI * f0 * t)
-                             + 0.30 * sin(2.0 * PI * 2.0 * f0 * t)
-                             + 0.15 * sin(2.0 * PI * 3.0 * f0 * t)
-                             + 0.10 * sin(2.0 * PI * 5.0 * f0 * t);
+                voice_phase += 2.0 * PI * f0 / 48000.0;
+                double voice = 0.55 * sin(voice_phase)
+                             + 0.30 * sin(2.0 * voice_phase)
+                             + 0.15 * sin(3.0 * voice_phase)
+                             + 0.10 * sin(5.0 * voice_phase);
                 s = (float)(env * 11000.0 * voice) + rand_unit(&rng) * 2200.0f;
             } else if (f < 550) {
                 /* Abrupt transitions / bursts */
@@ -110,7 +113,7 @@ static void generate_corpus(float *frames, int num_frames, int frame_size) {
                 case 0: s = 1.0e-40f; break;
                 case 1: s = -1.0e-40f; break;
                 case 2: s = 1.0e-38f; break;
-                case 3: s = -1.0e-20f; break;
+                case 3: s = -1.0e-38f; break;
                 default: s = 0.0f; break;
                 }
             } else {
@@ -118,10 +121,11 @@ static void generate_corpus(float *frames, int num_frames, int frame_size) {
                 if ((f % 6) < 2) {
                     s = (i % 2 == 0) ? 32768.0f : -32768.0f;
                 } else if ((f % 6) < 4) {
-                    double v = 50000.0 * sin(2.0 * PI * 310.0 * t);
-                    s = (v > 32767.0) ? 32767.0f : ((v < -32768.0) ? -32768.0f : (float)v);
+                    s = (i % 2 == 0) ? 65536.0f : -65536.0f;
                 } else {
-                    s = (i == (f % 32)) ? 1000000.0f : rand_unit(&rng) * 32767.0f;
+                    s = (i == (f % 32))
+                        ? ((f % 2 == 0) ? 1000000.0f : -1000000.0f)
+                        : rand_unit(&rng) * 32767.0f;
                 }
             }
             buf[i] = s;
@@ -222,17 +226,28 @@ static int test_model_buffer_api(void) {
     static const unsigned char bogus_buf[64] = {
         'R', 'N', 'N', 'O', 0xFF, 0xFF, 0xFF, 0xFF
     };
+
+    /* Null / non-positive buffer arguments must be rejected at API boundary. */
+    RNNModel *m0 = rnnoise_model_from_buffer(NULL, 64);
+    if (m0 != NULL) {
+        rnnoise_model_free(m0);
+        fprintf(stderr, "[FAIL] rnnoise_model_from_buffer accepted NULL buffer\n");
+        return 1;
+    }
     RNNModel *m1 = rnnoise_model_from_buffer(empty_buf, 0);
     if (m1 != NULL) {
-        DenoiseState *st1 = rnnoise_create(m1);
-        if (st1 != NULL) {
-            rnnoise_destroy(st1);
-            rnnoise_model_free(m1);
-            fprintf(stderr, "[FAIL] rnnoise_create accepted empty model buffer\n");
-            return 1;
-        }
         rnnoise_model_free(m1);
+        fprintf(stderr, "[FAIL] rnnoise_model_from_buffer accepted zero-length buffer\n");
+        return 1;
     }
+    RNNModel *m1n = rnnoise_model_from_buffer(empty_buf, -1);
+    if (m1n != NULL) {
+        rnnoise_model_free(m1n);
+        fprintf(stderr, "[FAIL] rnnoise_model_from_buffer accepted negative-length buffer\n");
+        return 1;
+    }
+
+    /* Corrupt buffer must be rejected cleanly by rnnoise_create(). */
     RNNModel *m2 = rnnoise_model_from_buffer(bogus_buf, (int)sizeof(bogus_buf));
     if (m2 != NULL) {
         DenoiseState *st2 = rnnoise_create(m2);
@@ -244,7 +259,16 @@ static int test_model_buffer_api(void) {
         }
         rnnoise_model_free(m2);
     }
-    if (rnnoise_model_from_filename("/nonexistent/rnnoise_model_does_not_exist.bin") != NULL) {
+
+    RNNModel *m3 = rnnoise_model_from_filename(NULL);
+    if (m3 != NULL) {
+        rnnoise_model_free(m3);
+        fprintf(stderr, "[FAIL] rnnoise_model_from_filename accepted NULL path\n");
+        return 1;
+    }
+    RNNModel *m4 = rnnoise_model_from_filename("/nonexistent/rnnoise_model_does_not_exist.bin");
+    if (m4 != NULL) {
+        rnnoise_model_free(m4);
         fprintf(stderr, "[FAIL] rnnoise_model_from_filename succeeded on nonexistent path\n");
         return 1;
     }
@@ -255,6 +279,7 @@ static int test_model_buffer_api(void) {
 typedef struct {
     const float *in_frames;
     const float *ref_out;
+    const float *ref_vad;
     int num_frames;
     int frame_size;
     int failed;
@@ -267,7 +292,7 @@ static void *thread_check_worker(void *arg) {
         a->failed = 1;
         return NULL;
     }
-    float out_buf[480];
+    float out_buf[EXPECTED_FRAME_SIZE];
     for (int f = 0; f < a->num_frames; ++f) {
         const float *in_p = a->in_frames + (size_t)f * (size_t)a->frame_size;
         const float *ref_p = a->ref_out + (size_t)f * (size_t)a->frame_size;
@@ -276,7 +301,8 @@ static void *thread_check_worker(void *arg) {
             a->failed = 1;
             break;
         }
-        if (memcmp(out_buf, ref_p, (size_t)a->frame_size * sizeof(float)) != 0) {
+        if (memcmp(&vad, &a->ref_vad[f], sizeof(float)) != 0 ||
+            memcmp(out_buf, ref_p, (size_t)a->frame_size * sizeof(float)) != 0) {
             a->failed = 1;
             break;
         }
@@ -286,43 +312,87 @@ static void *thread_check_worker(void *arg) {
 }
 
 static int test_multithreaded_determinism(const float *in_frames,
-                                          const float *ref_out,
                                           int frame_size) {
-    const int mt_frames = 100;
+    /* Use active speech + noise + burst slice (frames 400..549) with a fresh
+     * single-threaded reference so workers match exact output AND VAD. */
+    const int mt_start = 400;
+    const int mt_frames = 150;
+    const float *mt_in = in_frames + (size_t)mt_start * (size_t)frame_size;
+
+    float *mt_ref_out = (float *)malloc((size_t)mt_frames * (size_t)frame_size * sizeof(float));
+    float *mt_ref_vad = (float *)malloc((size_t)mt_frames * sizeof(float));
+    if (!mt_ref_out || !mt_ref_vad) {
+        free(mt_ref_out);
+        free(mt_ref_vad);
+        fprintf(stderr, "[FAIL] out of memory in multithread test\n");
+        return 1;
+    }
+
+    int failed = 0;
+    DenoiseState *ref_st = rnnoise_create(NULL);
+    if (!ref_st) {
+        free(mt_ref_out);
+        free(mt_ref_vad);
+        fprintf(stderr, "[FAIL] rnnoise_create failed for multithread reference\n");
+        return 1;
+    }
+    for (int f = 0; f < mt_frames; ++f) {
+        mt_ref_vad[f] = rnnoise_process_frame(
+            ref_st,
+            mt_ref_out + (size_t)f * (size_t)frame_size,
+            mt_in + (size_t)f * (size_t)frame_size);
+    }
+    rnnoise_destroy(ref_st);
+
     pthread_t threads[4];
     ThreadCheckArgs args[4];
+    int created = 0;
     for (int i = 0; i < 4; ++i) {
-        args[i].in_frames = in_frames;
-        args[i].ref_out = ref_out;
+        args[i].in_frames = mt_in;
+        args[i].ref_out = mt_ref_out;
+        args[i].ref_vad = mt_ref_vad;
         args[i].num_frames = mt_frames;
         args[i].frame_size = frame_size;
         args[i].failed = 0;
         if (pthread_create(&threads[i], NULL, thread_check_worker, &args[i]) != 0) {
-            fprintf(stderr, "[FAIL] pthread_create failed\n");
-            return 1;
+            fprintf(stderr, "[FAIL] pthread_create failed at thread %d\n", i);
+            failed = 1;
+            break;
         }
+        created++;
     }
-    int failed = 0;
-    for (int i = 0; i < 4; ++i) {
-        pthread_join(threads[i], NULL);
+    for (int i = 0; i < created; ++i) {
+        if (pthread_join(threads[i], NULL) != 0) {
+            fprintf(stderr, "[FAIL] pthread_join failed at thread %d\n", i);
+            failed = 1;
+        }
         if (args[i].failed) {
             failed = 1;
         }
     }
+
+    free(mt_ref_out);
+    free(mt_ref_vad);
+
     if (failed) {
         fprintf(stderr, "[FAIL] Multi-threaded DenoiseState determinism check failed\n");
         return 1;
     }
-    printf("Multi-thread determinism (4 threads x %d frames): bit-exact OK\n", mt_frames);
+    printf("Multi-thread determinism (4 threads x %d active frames, audio + VAD): bit-exact OK\n",
+           mt_frames);
     return 0;
 }
 #endif
 
 int main(void) {
     const int frame_size = rnnoise_get_frame_size();
+    if (frame_size != EXPECTED_FRAME_SIZE) {
+        fprintf(stderr, "[FAIL] Expected frame size %d, got %d\n", EXPECTED_FRAME_SIZE, frame_size);
+        return 1;
+    }
+
     const size_t total_samples = (size_t)NUM_FRAMES * (size_t)frame_size;
     const unsigned int supported_mask = rnnoise_test_get_supported_mask();
-    const int detected = rnnoise_test_get_detected_arch();
 
     const char *names[RNNOISE_ARCH_COUNT] = {
         "C/SSE2", "SSE4.1", "AVX2+FMA", "AVX-VNNI", "AVX512-VNNI"
@@ -331,10 +401,12 @@ int main(void) {
     float *in_frames = (float *)malloc(total_samples * sizeof(float));
     float *outs[RNNOISE_ARCH_COUNT] = {NULL};
     float *vads[RNNOISE_ARCH_COUNT] = {NULL};
+    int failed = 0;
 
     if (!in_frames) {
         fprintf(stderr, "[FAIL] out of memory\n");
-        return 1;
+        failed = 1;
+        goto cleanup;
     }
 
     for (int a = 0; a < RNNOISE_ARCH_COUNT; ++a) {
@@ -343,7 +415,8 @@ int main(void) {
             vads[a] = (float *)malloc(NUM_FRAMES * sizeof(float));
             if (!outs[a] || !vads[a]) {
                 fprintf(stderr, "[FAIL] out of memory\n");
-                return 1;
+                failed = 1;
+                goto cleanup;
             }
         }
     }
@@ -355,21 +428,12 @@ int main(void) {
             continue;
         }
         if (run_backend(a, names[a], in_frames, outs[a], vads[a], NUM_FRAMES, frame_size) != 0) {
-            return 1;
+            failed = 1;
+            goto cleanup;
         }
     }
 
-    int failed = 0;
-
-    /* Thresholds (float-S16 scale, full scale = 32768.0).
-     *
-     * SSE4.1 uses the same scalar vector_ps_to_epi8() rounding as C/SSE2,
-     * so SSE4.1 vs C is bit-exact (SNR = 200 dB).
-     *
-     * AVX2+FMA / VNNI use vectorized _mm256_cvtps_epi32() (round-to-nearest-even
-     * + FMA) instead of floor(0.5 + 127*x), yielding small bounded differences
-     * while catching any SIMD lane/sign/matmul defect.
-     */
+    /* Thresholds (float-S16 scale, full scale = 32768.0). */
     const double SSE_MAX_ABS_LIMIT = 1e-2;
     const double SSE_RMS_DIFF_LIMIT = 1e-3;
     const double SSE_MAX_VAD_LIMIT = 1e-5;
@@ -400,12 +464,14 @@ int main(void) {
         }
 
         if (a >= RNNOISE_ARCH_AVX_VNNI && (supported_mask & (1u << RNNOISE_ARCH_AVX2))) {
-            /* VNNI vpdpbusds computes the exact same saturated dot-product as AVX2. */
+            /* Pinned model satisfies the pairwise int8 bound (max |w0|+|w1| <= 129,
+             * 129 * 254 = 32766 < 32767), so VNNI vpdpbusds matches AVX2 closely. */
             DiffMetrics mv = compare_outputs(outs[RNNOISE_ARCH_AVX2], vads[RNNOISE_ARCH_AVX2],
                                              outs[a], vads[a], NUM_FRAMES, frame_size);
             printf("%s vs AVX2+FMA: max_abs_diff=%.6e rms_diff=%.6e max_vad_diff=%.6e SNR=%.2f dB\n",
                    names[a], mv.max_abs_diff, mv.rms_diff, mv.max_vad_diff, mv.snr_db);
-            if (mv.max_abs_diff > SSE_MAX_ABS_LIMIT || mv.snr_db < SSE_MIN_SNR_DB) {
+            if (mv.max_abs_diff > SSE_MAX_ABS_LIMIT || mv.rms_diff > SSE_RMS_DIFF_LIMIT ||
+                mv.max_vad_diff > SSE_MAX_VAD_LIMIT || mv.snr_db < SSE_MIN_SNR_DB) {
                 fprintf(stderr, "[FAIL] %s vs AVX2+FMA diverged!\n", names[a]);
                 failed = 1;
             }
@@ -418,13 +484,12 @@ int main(void) {
 
 #ifdef USE_PTHREADS
     rnnoise_test_set_arch_override(RNNOISE_ARCH_AUTO);
-    if (test_multithreaded_determinism(in_frames, outs[detected], frame_size) != 0) {
+    if (test_multithreaded_determinism(in_frames, frame_size) != 0) {
         failed = 1;
     }
-#else
-    (void)detected;
 #endif
 
+cleanup:
     rnnoise_test_set_arch_override(RNNOISE_ARCH_AUTO);
     free(in_frames);
     for (int a = 0; a < RNNOISE_ARCH_COUNT; ++a) {

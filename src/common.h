@@ -27,15 +27,15 @@ static RNN_INLINE void rnnoise_free (void *ptr)
 }
 #endif
 
-/** Copy n elements from src to dst. The 0* term provides compile-time type checking  */
+/** Copy n elements from src to dst. The 0*sizeof term provides compile-time type checking  */
 #ifndef OVERRIDE_RNN_COPY
-#define RNN_COPY(dst, src, n) (memcpy((dst), (src), (n)*sizeof(*(dst)) + 0*((dst)-(src)) ))
+#define RNN_COPY(dst, src, n) (memcpy((dst), (src), (n)*sizeof(*(dst)) + 0*sizeof((dst)-(src)) ))
 #endif
 
-/** Copy n elements from src to dst, allowing overlapping regions. The 0* term
+/** Copy n elements from src to dst, allowing overlapping regions. The 0*sizeof term
     provides compile-time type checking */
 #ifndef OVERRIDE_RNN_MOVE
-#define RNN_MOVE(dst, src, n) (memmove((dst), (src), (n)*sizeof(*(dst)) + 0*((dst)-(src)) ))
+#define RNN_MOVE(dst, src, n) (memmove((dst), (src), (n)*sizeof(*(dst)) + 0*sizeof((dst)-(src)) ))
 #endif
 
 /** Set n elements of dst to zero */
