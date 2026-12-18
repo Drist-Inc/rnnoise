@@ -18,7 +18,8 @@
 #endif
 
 #define WARMUP_FRAMES 200
-#define BENCH_FRAMES 3000
+#define BENCH_FRAMES 1000
+#define BENCH_ROUNDS 3
 #define EXPECTED_FRAME_SIZE 480
 #define FRAME_DURATION_US 10000.0
 #define PI 3.14159265358979323846
@@ -31,6 +32,14 @@ static int now_seconds(double *out_sec) {
     }
     *out_sec = (double)ctr.QuadPart / (double)freq.QuadPart;
     return 0;
+#elif defined(CLOCK_PROCESS_CPUTIME_ID)
+    /* Process CPU time avoids false speedup-gate failures under concurrent CI load. */
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) {
+        return -1;
+    }
+    *out_sec = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return 0;
 #else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -39,6 +48,13 @@ static int now_seconds(double *out_sec) {
     *out_sec = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
     return 0;
 #endif
+}
+
+static double median3(double a, double b, double c) {
+    if (a > b) { double t = a; a = b; b = t; }
+    if (b > c) { double t = b; b = c; c = t; }
+    if (a > b) { double t = a; a = b; b = t; }
+    return b;
 }
 
 static uint32_t xorshift32(uint32_t *state) {
@@ -137,11 +153,26 @@ int main(int argc, char **argv) {
     const char *names[RNNOISE_ARCH_COUNT] = {
         "C (SSE2)", "SSE4.1", "AVX2+FMA", "AVX-VNNI", "AVX512-VNNI"
     };
+    double samples[RNNOISE_ARCH_COUNT][BENCH_ROUNDS];
     double us_per_frame[RNNOISE_ARCH_COUNT] = {0.0};
     volatile float sink = 0.0f;
 
-    printf("RNNoise 0.2 SIMD micro-benchmark (%d warmup + %d frames = %.1f s audio @ 48 kHz)\n\n",
-           WARMUP_FRAMES, BENCH_FRAMES, (double)BENCH_FRAMES * 0.01);
+    /* Interleave rounds across all backends and take the median to suppress
+     * thermal/scheduler drift on shared CI nodes. */
+    for (int r = 0; r < BENCH_ROUNDS; ++r) {
+        for (int arch = 0; arch < RNNOISE_ARCH_COUNT; ++arch) {
+            if ((supported_mask & (1u << arch)) == 0) {
+                continue;
+            }
+            float tmp = 0.0f;
+            samples[arch][r] = bench_arch(arch, audio, frame_size, &tmp);
+            sink += tmp;
+        }
+    }
+
+    printf("RNNoise 0.2 SIMD micro-benchmark (%d warmup + %d rounds x %d frames = %.1f s audio @ 48 kHz)\n\n",
+           WARMUP_FRAMES, BENCH_ROUNDS, BENCH_FRAMES,
+           (double)(BENCH_ROUNDS * BENCH_FRAMES) * 0.01);
     printf("%-14s %12s %12s %12s %14s %18s\n",
            "Backend", "us/frame", "xRealtime", "% of 1 core", "Speedup vs C", "Speedup vs SSE4.1");
     printf("---------------------------------------------------------------------------------------\n");
@@ -150,9 +181,7 @@ int main(int argc, char **argv) {
         if ((supported_mask & (1u << arch)) == 0) {
             continue;
         }
-        float tmp = 0.0f;
-        us_per_frame[arch] = bench_arch(arch, audio, frame_size, &tmp);
-        sink += tmp;
+        us_per_frame[arch] = median3(samples[arch][0], samples[arch][1], samples[arch][2]);
 
         double us = us_per_frame[arch];
         double xrt = FRAME_DURATION_US / us;
