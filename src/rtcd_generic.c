@@ -11,6 +11,10 @@ RNNOISE_EXPORT int rnnoise_test_get_detected_arch(void) {
     return 0;
 }
 
+RNNOISE_EXPORT unsigned int rnnoise_test_get_supported_mask(void) {
+    return 1u;
+}
+
 RNNOISE_EXPORT int rnnoise_test_get_active_arch(void) {
     return 0;
 }

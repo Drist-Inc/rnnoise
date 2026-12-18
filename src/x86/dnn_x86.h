@@ -39,6 +39,18 @@ void compute_linear_avx2(const LinearLayer *linear, float *out, const float *in)
 void compute_activation_avx2(float *output, const float *input, int N, int activation);
 void compute_conv2d_avx2(const Conv2dLayer *conv, float *out, float *mem, const float *in, int height, int hstride, int activation);
 
+#ifdef RNN_HAVE_AVX_VNNI
+void compute_linear_avx_vnni(const LinearLayer *linear, float *out, const float *in);
+void compute_activation_avx_vnni(float *output, const float *input, int N, int activation);
+void compute_conv2d_avx_vnni(const Conv2dLayer *conv, float *out, float *mem, const float *in, int height, int hstride, int activation);
+#endif
+
+#ifdef RNN_HAVE_AVX512_VNNI
+void compute_linear_avx512_vnni(const LinearLayer *linear, float *out, const float *in);
+void compute_activation_avx512_vnni(float *output, const float *input, int N, int activation);
+void compute_conv2d_avx512_vnni(const Conv2dLayer *conv, float *out, float *mem, const float *in, int height, int hstride, int activation);
+#endif
+
 
 
 #ifdef RNN_ENABLE_X86_RTCD

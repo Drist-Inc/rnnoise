@@ -35,11 +35,13 @@
 
 #include "x86/x86cpu.h"
 /* We currently support 5 x86 variants:
- * arch[0] -> sse2
+ * arch[0] -> sse2 (baseline)
  * arch[1] -> sse4.1
- * arch[2] -> avx2
+ * arch[2] -> avx2 + fma
+ * arch[3] -> avx2 + fma + avx-vnni (VEX)
+ * arch[4] -> avx2 + fma + avx512-vnni (EVEX + VL)
  */
-#define OPUS_ARCHMASK 3
+#define OPUS_ARCHMASK 7
 int rnn_select_arch(void);
 
 #else

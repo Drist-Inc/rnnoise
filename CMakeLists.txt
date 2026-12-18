@@ -3,10 +3,12 @@ cmake_minimum_required(VERSION 3.21)
 project(rnnoise VERSION 0.2.0 LANGUAGES C)
 
 include(FetchContent)
+include(CheckCCompilerFlag)
 
 option(RNNOISE_BUILD_TESTS "Build RNNoise SIMD validation tests" ${PROJECT_IS_TOP_LEVEL})
 option(RNNOISE_BUILD_BENCH "Build RNNoise SIMD micro-benchmark" ${PROJECT_IS_TOP_LEVEL})
 option(RNNOISE_ENABLE_TEST_HOOKS "Enable runtime architecture override hooks for testing" OFF)
+option(RNNOISE_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 
 set(RNNOISE_MODEL_DIR "" CACHE PATH "Optional directory containing pre-extracted rnnoise_data.c and rnnoise_data.h")
 set(RNNOISE_MODEL_SHA256
@@ -94,6 +96,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$"
     set(_rnnoise_is_arm64 TRUE)
 endif()
 
+set(_rnnoise_have_avx_vnni FALSE)
+set(_rnnoise_have_avx512_vnni FALSE)
+
 if(_rnnoise_is_x86_64)
     target_sources(rnnoise PRIVATE
         src/rtcd_x86.c
@@ -118,8 +123,34 @@ if(_rnnoise_is_x86_64)
             COMPILE_OPTIONS "-msse4.1")
         set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
             COMPILE_OPTIONS "-mavx2;-mfma")
+
+        check_c_compiler_flag("-mavx2 -mfma -mavxvnni" RNNOISE_CC_HAS_AVX_VNNI)
+        if(RNNOISE_CC_HAS_AVX_VNNI)
+            target_sources(rnnoise PRIVATE src/x86/nnet_avx_vnni.c)
+            target_compile_definitions(rnnoise PRIVATE RNN_HAVE_AVX_VNNI)
+            set_source_files_properties(src/x86/nnet_avx_vnni.c PROPERTIES
+                COMPILE_OPTIONS "-mavx2;-mfma;-mavxvnni")
+            set(_rnnoise_have_avx_vnni TRUE)
+        endif()
+
+        check_c_compiler_flag("-mavx2 -mfma -mavx512f -mavx512vl -mavx512vnni" RNNOISE_CC_HAS_AVX512_VNNI)
+        if(RNNOISE_CC_HAS_AVX512_VNNI)
+            target_sources(rnnoise PRIVATE src/x86/nnet_avx512_vnni.c)
+            target_compile_definitions(rnnoise PRIVATE RNN_HAVE_AVX512_VNNI)
+            set_source_files_properties(src/x86/nnet_avx512_vnni.c PROPERTIES
+                COMPILE_OPTIONS "-mavx2;-mfma;-mavx512f;-mavx512vl;-mavx512vnni")
+            set(_rnnoise_have_avx512_vnni TRUE)
+        endif()
     endif()
-    message(STATUS "RNNoise SIMD: x86_64 RTCD enabled (C/SSE2 + SSE4.1 + AVX2+FMA)")
+
+    set(_rnnoise_simd_desc "C/SSE2 + SSE4.1 + AVX2+FMA")
+    if(_rnnoise_have_avx_vnni)
+        string(APPEND _rnnoise_simd_desc " + AVX-VNNI")
+    endif()
+    if(_rnnoise_have_avx512_vnni)
+        string(APPEND _rnnoise_simd_desc " + AVX-512-VNNI")
+    endif()
+    message(STATUS "RNNoise SIMD: x86_64 RTCD enabled (${_rnnoise_simd_desc})")
 elseif(_rnnoise_is_arm64)
     # On AArch64 (Linux, macOS Apple Silicon, Android arm64-v8a, Windows ARM64),
     # __ARM_NEON is defined by the compiler and src/vec.h selects src/vec_neon.h
@@ -146,19 +177,41 @@ else()
     endif()
 endif()
 
+set(_rnnoise_san_flags "")
+if(RNNOISE_ENABLE_SANITIZERS)
+    if(MSVC)
+        message(FATAL_ERROR "RNNOISE_ENABLE_SANITIZERS is only supported on GCC/Clang")
+    endif()
+    set(_rnnoise_san_flags -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+    target_compile_options(rnnoise PRIVATE ${_rnnoise_san_flags})
+    target_link_options(rnnoise PUBLIC ${_rnnoise_san_flags})
+    message(STATUS "RNNoise Sanitizers: ASan + UBSan enabled")
+endif()
+
 if(RNNOISE_BUILD_TESTS)
     enable_testing()
+    find_package(Threads)
 
     add_executable(test_rtcd tests/test_rtcd.c)
     target_link_libraries(test_rtcd PRIVATE rnnoise::rnnoise)
     target_include_directories(test_rtcd PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     set_target_properties(test_rtcd PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+    if(_rnnoise_san_flags)
+        target_compile_options(test_rtcd PRIVATE ${_rnnoise_san_flags})
+    endif()
     add_test(NAME rnnoise_rtcd COMMAND test_rtcd)
 
     add_executable(test_diff_simd tests/test_diff_simd.c)
     target_link_libraries(test_diff_simd PRIVATE rnnoise::rnnoise)
+    if(Threads_FOUND)
+        target_link_libraries(test_diff_simd PRIVATE Threads::Threads)
+        target_compile_definitions(test_diff_simd PRIVATE RNNOISE_HAVE_THREADS=1)
+    endif()
     target_include_directories(test_diff_simd PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     set_target_properties(test_diff_simd PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+    if(_rnnoise_san_flags)
+        target_compile_options(test_diff_simd PRIVATE ${_rnnoise_san_flags})
+    endif()
     add_test(NAME rnnoise_diff_simd COMMAND test_diff_simd)
 
     if(UNIX)
@@ -166,19 +219,35 @@ if(RNNOISE_BUILD_TESTS)
         target_link_libraries(test_guard_pages PRIVATE rnnoise::rnnoise)
         target_include_directories(test_guard_pages PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
         set_target_properties(test_guard_pages PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+        if(_rnnoise_san_flags)
+            target_compile_options(test_guard_pages PRIVATE ${_rnnoise_san_flags})
+        endif()
         add_test(NAME rnnoise_guard_pages COMMAND test_guard_pages)
     endif()
 
-    if(_rnnoise_is_x86_64 AND UNIX AND NOT APPLE)
+    if((_rnnoise_is_x86_64 OR _rnnoise_is_arm64) AND UNIX AND NOT APPLE AND NOT RNNOISE_ENABLE_SANITIZERS)
         find_package(Python3 COMPONENTS Interpreter)
         find_program(OBJDUMP_EXECUTABLE objdump)
         if(Python3_FOUND AND OBJDUMP_EXECUTABLE)
+            set(_isa_args
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_isa.py"
+                --objdump "${OBJDUMP_EXECUTABLE}"
+                --archive $<TARGET_FILE:rnnoise>
+            )
+            if(_rnnoise_is_arm64)
+                list(APPEND _isa_args --arch aarch64)
+            else()
+                list(APPEND _isa_args --arch x86_64)
+                if(_rnnoise_have_avx_vnni)
+                    list(APPEND _isa_args --expect-avx-vnni)
+                endif()
+                if(_rnnoise_have_avx512_vnni)
+                    list(APPEND _isa_args --expect-avx512-vnni)
+                endif()
+            endif()
             add_test(
                 NAME rnnoise_isa_check
-                COMMAND ${Python3_EXECUTABLE}
-                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_isa.py"
-                    --objdump "${OBJDUMP_EXECUTABLE}"
-                    --archive $<TARGET_FILE:rnnoise>
+                COMMAND ${Python3_EXECUTABLE} ${_isa_args}
             )
         endif()
     endif()
@@ -189,4 +258,7 @@ if(RNNOISE_BUILD_BENCH)
     target_link_libraries(bench_rnnoise PRIVATE rnnoise::rnnoise)
     target_include_directories(bench_rnnoise PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests")
     set_target_properties(bench_rnnoise PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+    if(_rnnoise_san_flags)
+        target_compile_options(bench_rnnoise PRIVATE ${_rnnoise_san_flags})
+    endif()
 endif()

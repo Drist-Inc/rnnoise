@@ -235,6 +235,8 @@ struct RNNModel {
 RNNModel *rnnoise_model_from_buffer(const void *ptr, int len) {
   RNNModel *model;
   model = malloc(sizeof(*model));
+  if (model == NULL) return NULL;
+  model->file = NULL;
   model->blob = NULL;
   model->const_blob = ptr;
   model->blob_len = len;
@@ -244,23 +246,32 @@ RNNModel *rnnoise_model_from_buffer(const void *ptr, int len) {
 RNNModel *rnnoise_model_from_filename(const char *filename) {
   RNNModel *model;
   FILE *f = fopen(filename, "rb");
+  if (f == NULL) return NULL;
   model = rnnoise_model_from_file(f);
+  if (model == NULL) {
+    fclose(f);
+    return NULL;
+  }
   model->file = f;
   return model;
 }
 
 RNNModel *rnnoise_model_from_file(FILE *f) {
   RNNModel *model;
+  long blob_len;
+  if (f == NULL) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) return NULL;
+  blob_len = ftell(f);
+  if (blob_len <= 0) return NULL;
+  if (fseek(f, 0, SEEK_SET) != 0) return NULL;
+
   model = malloc(sizeof(*model));
+  if (model == NULL) return NULL;
   model->file = NULL;
-
-  fseek(f, 0, SEEK_END);
-  model->blob_len = ftell(f);
-  fseek(f, 0, SEEK_SET);
-
+  model->blob_len = (int)blob_len;
   model->const_blob = NULL;
-  model->blob = malloc(model->blob_len);
-  if (fread(model->blob, model->blob_len, 1, f) != 1)
+  model->blob = malloc((size_t)model->blob_len);
+  if (model->blob == NULL || fread(model->blob, (size_t)model->blob_len, 1, f) != 1)
   {
     rnnoise_model_free(model);
     return NULL;
@@ -269,6 +280,7 @@ RNNModel *rnnoise_model_from_file(FILE *f) {
 }
 
 void rnnoise_model_free(RNNModel *model) {
+  if (model == NULL) return;
   if (model->file != NULL) fclose(model->file);
   if (model->blob != NULL) free(model->blob);
   free(model);

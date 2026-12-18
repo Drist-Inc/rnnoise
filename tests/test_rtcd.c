@@ -25,8 +25,11 @@ static int cpuinfo_has_flag(const char *flag) {
             }
             p++;
             while (*p) {
-                while (*p == ' ' || *p == '\t') {
+                while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
                     p++;
+                }
+                if (!*p) {
+                    break;
                 }
                 const char *start = p;
                 while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
@@ -54,6 +57,10 @@ static const char *arch_name(int arch) {
         return "SSE4.1";
     case RNNOISE_ARCH_AVX2:
         return "AVX2+FMA";
+    case RNNOISE_ARCH_AVX_VNNI:
+        return "AVX-VNNI";
+    case RNNOISE_ARCH_AVX512_VNNI:
+        return "AVX512-VNNI";
     default:
         return "UNKNOWN";
     }
@@ -68,8 +75,10 @@ int main(void) {
 
     rnnoise_test_set_arch_override(RNNOISE_ARCH_AUTO);
     int detected = rnnoise_test_get_detected_arch();
+    unsigned int supported_mask = rnnoise_test_get_supported_mask();
     int active = rnnoise_test_get_active_arch();
-    printf("Detected RTCD arch: %d (%s)\n", detected, arch_name(detected));
+    printf("Detected RTCD arch: %d (%s), supported_mask=0x%x\n",
+           detected, arch_name(detected), supported_mask);
 
     if (detected != active) {
         fprintf(stderr, "[FAIL] active arch (%d) != detected arch (%d) in AUTO mode\n",
@@ -77,21 +86,43 @@ int main(void) {
         return 1;
     }
 
+    if ((supported_mask & (1u << detected)) == 0) {
+        fprintf(stderr, "[FAIL] detected arch %d not present in supported_mask=0x%x\n",
+                detected, supported_mask);
+        return 1;
+    }
+
 #if defined(__linux__) && (defined(__x86_64__) || defined(_M_X64))
+    int has_sse41 = cpuinfo_has_flag("sse4_1");
     int has_avx2 = cpuinfo_has_flag("avx2");
     int has_fma = cpuinfo_has_flag("fma");
-    int has_sse41 = cpuinfo_has_flag("sse4_1");
-    int expected = 0;
-    if (has_sse41 == 1) {
-        expected = 1;
-        if (has_avx2 == 1 && has_fma == 1) {
-            expected = 2;
+    int has_avx_vnni = cpuinfo_has_flag("avx_vnni");
+    int has_avx512f = cpuinfo_has_flag("avx512f");
+    int has_avx512vl = cpuinfo_has_flag("avx512vl");
+    int has_avx512_vnni = cpuinfo_has_flag("avx512_vnni");
+
+    if (has_sse41 >= 0) {
+        int expected_min = 0;
+        if (has_sse41 == 1) {
+            expected_min = 1;
+            if (has_avx2 == 1 && has_fma == 1) {
+                expected_min = 2;
+            }
         }
-    }
-    if (has_sse41 >= 0 && detected != expected) {
-        fprintf(stderr, "[FAIL] RTCD detected=%d (%s) but /proc/cpuinfo expects %d (%s)\n",
-                detected, arch_name(detected), expected, arch_name(expected));
-        return 1;
+        int expected_max = expected_min;
+        if (expected_min == 2) {
+            if (has_avx_vnni == 1) {
+                expected_max = 3;
+            }
+            if (has_avx512f == 1 && has_avx512vl == 1 && has_avx512_vnni == 1) {
+                expected_max = 4;
+            }
+        }
+        if (detected < expected_min || detected > expected_max) {
+            fprintf(stderr, "[FAIL] RTCD detected=%d (%s) outside expected [%d..%d] from /proc/cpuinfo\n",
+                    detected, arch_name(detected), expected_min, expected_max);
+            return 1;
+        }
     }
 #endif
 
@@ -101,7 +132,10 @@ int main(void) {
         in_buf[i] = (float)(8000.0 * sin(2.0 * 3.14159265358979323846 * 300.0 * (double)i / 48000.0));
     }
 
-    for (int arch = 0; arch <= detected; ++arch) {
+    for (int arch = 0; arch < RNNOISE_ARCH_COUNT; ++arch) {
+        if ((supported_mask & (1u << arch)) == 0) {
+            continue;
+        }
         rnnoise_test_set_arch_override(arch);
         if (rnnoise_test_get_active_arch() != arch) {
             fprintf(stderr, "[FAIL] Arch override %d did not take effect\n", arch);
