@@ -29,13 +29,21 @@ from collections import defaultdict
 # Matches both GNU ("obj.o: file format ...") and LLVM ("lib.a(obj.o): file format ...")
 OBJECT_HEADER_RE = re.compile(r"^(?:[^\s:(]+\()?([^\s:()]+\.o)\)?:\s+file format")
 
-# Matches disassembly lines with raw hex bytes:
+# Matches x86_64 disassembly lines with raw hex bytes:
 #   "  12a:  62 f2 75 28 51 01   vpdpbusds (%rcx),%ymm1,%ymm0"
 #   "  12a:  c4 e2 75 51 01      {vex} vpdpbusds (%rcx),%ymm1,%ymm0"
+#   "  12a:  ff ff               (bad)" / "<unknown>"
 RAW_INSN_LINE_RE = re.compile(
     r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s+)+)\s*"
     r"(?:(\{(?:vex|vex2|vex3|evex|rex|rex2)\})\s+)?"
-    r"([a-zA-Z(][a-zA-Z0-9_.)]*)\b(.*)$"
+    r"(\(bad\)|<unknown>|[a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$"
+)
+
+# Matches AArch64 disassembly lines with 32-bit hex instruction words (GNU & LLVM):
+#   "  12a:  4e22cc20   fmla v0.4s, v1.4s, v2.4s"
+AARCH64_INSN_LINE_RE = re.compile(
+    r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\s+"
+    r"(\(bad\)|<unknown>|[a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$"
 )
 
 YMM_RE = re.compile(r"\bymm\d+\b")
@@ -158,7 +166,7 @@ def classify_x86(raw_bytes, mnemonic: str, operands: str, prefix: str = ""):
     pfx = prefix.lower()
     enc = decode_encoding_prefix(raw_bytes)
 
-    is_bad = (mn == "(bad)")
+    is_bad = mn in ("(bad)", "<unknown>")
     is_evex = (
         enc == "evex"
         or pfx == "{evex}"
@@ -207,7 +215,7 @@ def check_aarch64(objdump: str, archive: str) -> int:
         sys.stderr.write(f"[FAIL] objdump exited with {proc.returncode}: {proc.stderr}\n")
         return 1
 
-    counts = defaultdict(lambda: {"total": 0, "neon": 0})
+    counts = defaultdict(lambda: {"total": 0, "neon": 0, "bad": 0})
     current_obj = None
 
     for line in proc.stdout.splitlines():
@@ -218,11 +226,13 @@ def check_aarch64(objdump: str, archive: str) -> int:
             continue
         if current_obj is None:
             continue
-        m_insn = RAW_INSN_LINE_RE.match(line)
+        m_insn = AARCH64_INSN_LINE_RE.match(line)
         if not m_insn:
             continue
         counts[current_obj]["total"] += 1
-        if AARCH64_NEON_OP_RE.search(m_insn.group(4).lower()):
+        if m_insn.group(2).lower() in ("(bad)", "<unknown>"):
+            counts[current_obj]["bad"] += 1
+        if AARCH64_NEON_OP_RE.search((m_insn.group(3) or "").lower()):
             counts[current_obj]["neon"] += 1
 
     if not counts:
@@ -290,7 +300,7 @@ def check_x86_64(objdump: str, archive: str, expect_avx_vnni: bool, expect_avx51
         raw_bytes = [int(b, 16) for b in raw_hex]
         prefix = m_insn.group(2) or ""
         mnemonic = m_insn.group(3)
-        operands = m_insn.group(4).strip()
+        operands = (m_insn.group(4) or "").strip()
         counts[current_obj]["total"] += 1
 
         cls = classify_x86(raw_bytes, mnemonic, operands, prefix)
@@ -327,11 +337,11 @@ def check_x86_64(objdump: str, archive: str, expect_avx_vnni: bool, expect_avx51
         s = samples[obj]
         status = "OK"
 
-        if "denoise" in obj:
+        if "denoise" in obj and c["total"] > 0:
             seen["denoise"] = True
-        if "nnet_default" in obj:
+        if "nnet_default" in obj and c["total"] > 0:
             seen["nnet_default"] = True
-        if "rtcd_x86" in obj:
+        if "rtcd_x86" in obj and c["total"] > 0:
             seen["rtcd_x86"] = True
 
         if c["bad"] > 0:

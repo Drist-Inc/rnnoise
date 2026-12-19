@@ -40,7 +40,7 @@
 
 #define USE_SU_BIAS
 
-#ifndef __SSE_4_1__
+#ifndef __SSE4_1__
 static inline __m128 mm_floor_ps(__m128 x) {
   __m128 half = _mm_set1_ps(0.5);
   return _mm_cvtepi32_ps(_mm_cvtps_epi32(_mm_sub_ps(x, half)));
@@ -324,20 +324,29 @@ static inline __m256 exp8_approx(__m256 X)
 }
 
 static inline void vector_ps_to_epi8(unsigned char *x, const float *_x, int len) {
-    int i;
-   __m256 const127 = _mm256_set1_ps(127.f);
-    for (i=0;i<len;i+=8) {
+    int i = 0;
+    const __m256 const127 = _mm256_set1_ps(127.f);
+    const __m256 min_in = _mm256_set1_ps(-1.f);
+    const __m256 max_in = _mm256_set1_ps(1.f);
+    const __m256i zero = _mm256_setzero_si256();
+    for (; i <= len - 8; i += 8) {
        __m256 xf;
        __m256i xi;
        xf = _mm256_loadu_ps(&_x[i]);
+       xf = _mm256_max_ps(min_in, _mm256_min_ps(max_in, xf));
        xf = _mm256_fmadd_ps(xf, const127, const127);
        xi = _mm256_cvtps_epi32(xf);
-       xi = _mm256_packus_epi32(xi,  _mm256_setzero_si256());
+       xi = _mm256_packus_epi32(xi, zero);
        xi = _mm256_permute4x64_epi64(xi, 0xD8);
-       xi = _mm256_packus_epi16(xi, _mm256_setzero_si256());
-       xi = _mm256_permutevar8x32_epi32(xi, _mm256_setr_epi32(0,1, 0,0, 0,0, 0,0));
-       _mm256_storeu_si256 ((__m256i *)(void*)&x[i], xi);
-   }
+       xi = _mm256_packus_epi16(xi, zero);
+       _mm_storel_epi64((__m128i *)(void *)&x[i], _mm256_castsi256_si128(xi));
+    }
+    for (; i < len; ++i) {
+       float v = _x[i];
+       if (v < -1.f) v = -1.f;
+       else if (v > 1.f) v = 1.f;
+       x[i] = (unsigned char)(127 + (int)floor(.5 + 127.0 * (double)v));
+    }
 }
 
 #else
@@ -378,7 +387,12 @@ static inline __m256 exp8_approx(__m256 X)
 
 static inline void vector_ps_to_epi8(unsigned char *x, const float *_x, int len) {
     int i;
-    for (i=0;i<len;i++) x[i] = 127+(int)floor(.5+127*_x[i]);
+    for (i = 0; i < len; i++) {
+       float v = _x[i];
+       if (v < -1.f) v = -1.f;
+       else if (v > 1.f) v = 1.f;
+       x[i] = (unsigned char)(127 + (int)floor(.5 + 127.0 * (double)v));
+    }
 }
 
 #endif

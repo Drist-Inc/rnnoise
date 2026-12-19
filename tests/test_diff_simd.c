@@ -247,7 +247,7 @@ static int test_model_buffer_api(void) {
         return 1;
     }
 
-    /* Corrupt buffer must be rejected cleanly by rnnoise_create(). */
+    /* Corrupt buffer with wrong magic must be rejected cleanly by rnnoise_create(). */
     RNNModel *m2 = rnnoise_model_from_buffer(bogus_buf, (int)sizeof(bogus_buf));
     if (m2 != NULL) {
         DenoiseState *st2 = rnnoise_create(m2);
@@ -258,6 +258,29 @@ static int test_model_buffer_api(void) {
             return 1;
         }
         rnnoise_model_free(m2);
+    }
+
+    /* Valid DNNw magic with wrong type (int8 instead of int) on weights_idx
+     * must also be rejected cleanly (verifies type & schema validation). */
+    {
+        unsigned char crafted[128];
+        memset(crafted, 0, sizeof(crafted));
+        memcpy(crafted, "DNNw", 4);
+        /* version=0, type=3 (int8), size=16, block_size=64, name="gru1_input_weights_idx" */
+        int32_t hdr[4] = {0, 3, 16, 64};
+        memcpy(crafted + 4, hdr, sizeof(hdr));
+        memcpy(crafted + 20, "gru1_input_weights_idx", 23);
+        RNNModel *mc = rnnoise_model_from_buffer(crafted, (int)sizeof(crafted));
+        if (mc != NULL) {
+            DenoiseState *stc = rnnoise_create(mc);
+            if (stc != NULL) {
+                rnnoise_destroy(stc);
+                rnnoise_model_free(mc);
+                fprintf(stderr, "[FAIL] rnnoise_create accepted incomplete/mistyped DNNw blob\n");
+                return 1;
+            }
+            rnnoise_model_free(mc);
+        }
     }
 
     RNNModel *m3 = rnnoise_model_from_filename(NULL);
@@ -464,8 +487,9 @@ int main(void) {
         }
 
         if (a >= RNNOISE_ARCH_AVX_VNNI && (supported_mask & (1u << RNNOISE_ARCH_AVX2))) {
-            /* Pinned model satisfies the pairwise int8 bound (max |w0|+|w1| <= 129,
-             * 129 * 254 = 32766 < 32767), so VNNI vpdpbusds matches AVX2 closely. */
+            /* Pinned model satisfies the same-sign pairwise int8 bound
+             * max(max(0,w0)+max(0,w1), max(0,-w0)+max(0,-w1)) <= 129
+             * (129 * 254 = 32766 < 32767), so VNNI vpdpbusds matches AVX2. */
             DiffMetrics mv = compare_outputs(outs[RNNOISE_ARCH_AVX2], vads[RNNOISE_ARCH_AVX2],
                                              outs[a], vads[a], NUM_FRAMES, frame_size);
             printf("%s vs AVX2+FMA: max_abs_diff=%.6e rms_diff=%.6e max_vad_diff=%.6e SNR=%.2f dB\n",

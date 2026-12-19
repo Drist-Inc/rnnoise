@@ -140,7 +140,7 @@ static void compute_band_corr(float *bandE, const kiss_fft_cpx *X, const kiss_ff
 
 static void interp_band_gain(float *g, const float *bandE) {
   int i,j;
-  memset(g, 0, FREQ_SIZE);
+  RNN_CLEAR(g, FREQ_SIZE);
   for (i=1;i<NB_BANDS;i++)
   {
     int band_size;
@@ -388,7 +388,7 @@ int rnn_compute_frame_features(DenoiseState *st, kiss_fft_cpx *X, kiss_fft_cpx *
   forward_transform(P, p);
   compute_band_energy(Ep, P);
   compute_band_corr(Exp, X, P);
-  for (i=0;i<NB_BANDS;i++) Exp[i] = Exp[i]/sqrt(.001+Ex[i]*Ep[i]);
+  for (i=0;i<NB_BANDS;i++) Exp[i] = (float)(Exp[i]/sqrt(.001+(double)Ex[i]*(double)Ep[i]));
   dct(&features[NB_BANDS], Exp);
   features[2*NB_BANDS] = .01*(pitch_index-300);
   logMax = -2;

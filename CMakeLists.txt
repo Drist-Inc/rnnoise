@@ -7,7 +7,9 @@ endif()
 project(rnnoise VERSION 0.2.0 LANGUAGES C)
 
 include(FetchContent)
+include(CheckCCompilerFlag)
 include(CheckCSourceCompiles)
+include(CMakePushCheckState)
 
 option(RNNOISE_BUILD_TESTS "Build RNNoise SIMD validation tests" ${PROJECT_IS_TOP_LEVEL})
 option(RNNOISE_BUILD_BENCH "Build RNNoise SIMD micro-benchmark" ${PROJECT_IS_TOP_LEVEL})
@@ -15,13 +17,22 @@ option(RNNOISE_ENABLE_TEST_HOOKS "Enable runtime architecture override hooks for
 option(RNNOISE_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(RNNOISE_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/model_version" _rnnoise_default_model_sha256)
+string(STRIP "${_rnnoise_default_model_sha256}" _rnnoise_default_model_sha256)
+
 set(RNNOISE_MODEL_DIR "" CACHE PATH "Optional directory containing pre-extracted rnnoise_data.c and rnnoise_data.h")
 set(RNNOISE_MODEL_SHA256
-    "0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37"
+    "${_rnnoise_default_model_sha256}"
     CACHE STRING "Expected SHA256 of the RNNoise 0.2 model archive")
 set(RNNOISE_MODEL_URL
-    "https://media.xiph.org/rnnoise/models/rnnoise_data-${RNNOISE_MODEL_SHA256}.tar.gz"
-    CACHE STRING "URL of the RNNoise 0.2 model archive")
+    ""
+    CACHE STRING "Optional override URL of the RNNoise 0.2 model archive")
+
+if(RNNOISE_MODEL_URL)
+    set(_rnnoise_model_url "${RNNOISE_MODEL_URL}")
+else()
+    set(_rnnoise_model_url "https://media.xiph.org/rnnoise/models/rnnoise_data-${RNNOISE_MODEL_SHA256}.tar.gz")
+endif()
 
 if(RNNOISE_BUILD_TESTS OR RNNOISE_BUILD_BENCH)
     set(_rnnoise_test_hooks ON)
@@ -40,7 +51,7 @@ if(RNNOISE_MODEL_DIR)
 else()
     FetchContent_Declare(
         rnnoise_model
-        URL "${RNNOISE_MODEL_URL}"
+        URL "${_rnnoise_model_url}"
         URL_HASH "SHA256=${RNNOISE_MODEL_SHA256}"
     )
     FetchContent_MakeAvailable(rnnoise_model)
@@ -112,27 +123,61 @@ if(_rnnoise_is_x86_64)
     target_compile_definitions(rnnoise PRIVATE RNN_ENABLE_X86_RTCD)
 
     if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        target_compile_options(rnnoise PRIVATE
+            /clang:-march=x86-64 /clang:-mno-sse3 /clang:-mno-ssse3
+            /clang:-mno-sse4.1 /clang:-mno-sse4.2 /clang:-mno-avx
+            /clang:-mno-avx2 /clang:-mno-fma /clang:-mno-avx512f)
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
-            COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mssse3;/clang:-msse4.1")
+            COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mssse3;/clang:-msse4.1;/clang:-mno-sse4.2;/clang:-mno-avx;/clang:-mno-fma")
         set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
-            COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mavx2;/clang:-mfma")
+            COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mavx2;/clang:-mfma;/clang:-mno-avx512f")
     elseif(MSVC)
+        # MSVC x64 always guarantees SSE2, but does not predefine __SSE2__/__SSSE3__.
+        set_source_files_properties(src/nnet_default.c PROPERTIES
+            COMPILE_DEFINITIONS "__SSE2__")
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
             COMPILE_DEFINITIONS "OPUS_X86_MAY_HAVE_SSE4_1")
         set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2"
             COMPILE_DEFINITIONS "__FMA__")
     else()
-        # Pin portable x86-64 baseline on the library so inherited -march=native
-        # or -march=znver* flags from parent projects cannot leak higher ISAs
-        # into baseline/RTCD objects or cross-contaminate VEX/EVEX backends.
-        target_compile_options(rnnoise PRIVATE -march=x86-64)
-        set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
-            COMPILE_OPTIONS "-march=x86-64;-mssse3;-msse4.1;-mno-sse4.2;-mno-avx;-mno-fma")
-        set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
-            COMPILE_OPTIONS "-march=x86-64;-mavx2;-mfma;-mno-avx512f")
+        # Pin portable x86-64 baseline AND explicitly disable higher standalone
+        # -m* flags so inherited parent flags (-march=native, -mavx2, -mfma,
+        # -mavxvnni, -mbmi2, -mpopcnt, etc.) cannot leak into baseline/RTCD TUs
+        # or cross-contaminate VEX/EVEX SIMD backends.
+        set(_rnnoise_base_no_isa
+            -march=x86-64
+            -mno-sse3 -mno-ssse3 -mno-sse4.1 -mno-sse4.2
+            -mno-avx -mno-avx2 -mno-fma -mno-avx512f
+            -mno-bmi -mno-bmi2 -mno-popcnt -mno-aes -mno-pclmul
+        )
+        check_c_compiler_flag("-mno-avxvnni" RNNOISE_CC_HAS_NO_AVX_VNNI)
+        if(RNNOISE_CC_HAS_NO_AVX_VNNI)
+            list(APPEND _rnnoise_base_no_isa -mno-avxvnni)
+        endif()
 
-        set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavxvnni -mno-avx512f")
+        target_compile_options(rnnoise PRIVATE ${_rnnoise_base_no_isa})
+
+        set(_rnnoise_sse41_opts
+            -march=x86-64 -mssse3 -msse4.1
+            -mno-sse4.2 -mno-avx -mno-avx2 -mno-fma -mno-avx512f
+            -mno-bmi -mno-bmi2 -mno-popcnt -mno-aes -mno-pclmul
+        )
+        set(_rnnoise_avx2_opts
+            -march=x86-64 -mavx2 -mfma
+            -mno-avx512f -mno-bmi -mno-bmi2 -mno-popcnt -mno-aes -mno-pclmul
+        )
+        if(RNNOISE_CC_HAS_NO_AVX_VNNI)
+            list(APPEND _rnnoise_sse41_opts -mno-avxvnni)
+            list(APPEND _rnnoise_avx2_opts -mno-avxvnni)
+        endif()
+        set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
+            COMPILE_OPTIONS "${_rnnoise_sse41_opts}")
+        set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
+            COMPILE_OPTIONS "${_rnnoise_avx2_opts}")
+
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavxvnni -mno-avx512f -mno-bmi -mno-bmi2 -mno-popcnt")
         check_c_source_compiles("
             #include <immintrin.h>
             #if !defined(__AVX2__) || !defined(__AVXVNNI__) || defined(__AVX512F__)
@@ -143,16 +188,17 @@ if(_rnnoise_is_x86_64)
             }
             int main(void) { return 0; }
         " RNNOISE_CC_HAS_AVX_VNNI)
-        set(CMAKE_REQUIRED_FLAGS "")
+        cmake_pop_check_state()
         if(RNNOISE_CC_HAS_AVX_VNNI)
             target_sources(rnnoise PRIVATE src/x86/nnet_avx_vnni.c)
             target_compile_definitions(rnnoise PRIVATE RNN_HAVE_AVX_VNNI)
             set_source_files_properties(src/x86/nnet_avx_vnni.c PROPERTIES
-                COMPILE_OPTIONS "-march=x86-64;-mavx2;-mfma;-mavxvnni;-mno-avx512f")
+                COMPILE_OPTIONS "-march=x86-64;-mavx2;-mfma;-mavxvnni;-mno-avx512f;-mno-bmi;-mno-bmi2;-mno-popcnt;-mno-aes;-mno-pclmul")
             set(_rnnoise_have_avx_vnni TRUE)
         endif()
 
-        set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavx512f -mavx512vl -mavx512vnni -mno-avxvnni")
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavx512f -mavx512vl -mavx512vnni -mno-avxvnni -mno-bmi -mno-bmi2 -mno-popcnt")
         check_c_source_compiles("
             #include <immintrin.h>
             #if !defined(__AVX2__) || !defined(__AVX512VNNI__) || !defined(__AVX512VL__) || defined(__AVXVNNI__)
@@ -163,12 +209,20 @@ if(_rnnoise_is_x86_64)
             }
             int main(void) { return 0; }
         " RNNOISE_CC_HAS_AVX512_VNNI)
-        set(CMAKE_REQUIRED_FLAGS "")
+        cmake_pop_check_state()
         if(RNNOISE_CC_HAS_AVX512_VNNI)
+            set(_rnnoise_avx512_opts
+                -march=x86-64 -mavx2 -mfma -mavx512f -mavx512vl -mavx512vnni
+                -mno-avxvnni -mno-bmi -mno-bmi2 -mno-popcnt -mno-aes -mno-pclmul
+            )
+            check_c_compiler_flag("-mprefer-vector-width=256" RNNOISE_CC_HAS_PREFER_256)
+            if(RNNOISE_CC_HAS_PREFER_256)
+                list(APPEND _rnnoise_avx512_opts -mprefer-vector-width=256)
+            endif()
             target_sources(rnnoise PRIVATE src/x86/nnet_avx512_vnni.c)
             target_compile_definitions(rnnoise PRIVATE RNN_HAVE_AVX512_VNNI)
             set_source_files_properties(src/x86/nnet_avx512_vnni.c PROPERTIES
-                COMPILE_OPTIONS "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mavx512vnni;-mno-avxvnni")
+                COMPILE_OPTIONS "${_rnnoise_avx512_opts}")
             set(_rnnoise_have_avx512_vnni TRUE)
         endif()
     endif()
@@ -183,8 +237,10 @@ if(_rnnoise_is_x86_64)
     message(STATUS "RNNoise SIMD: x86_64 RTCD enabled (${_rnnoise_simd_desc})")
 elseif(_rnnoise_is_arm64)
     # On AArch64 (Linux, macOS Apple Silicon, Android arm64-v8a, Windows ARM64),
-    # __ARM_NEON is defined by the compiler and src/vec.h selects src/vec_neon.h
-    # automatically inside src/nnet_default.c.
+    # __ARM_NEON selects src/vec_neon.h inside src/nnet_default.c.
+    if(MSVC)
+        target_compile_definitions(rnnoise PRIVATE __ARM_NEON)
+    endif()
     if(_rnnoise_test_hooks)
         target_sources(rnnoise PRIVATE src/rtcd_generic.c)
     endif()

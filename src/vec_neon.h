@@ -388,8 +388,8 @@ static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale,
       int16x8_t x_short;
       xi0 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i])));
       xi4 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i+4])));
-      x_short = vcombine_s16(vmovn_s32(xi0), vmovn_s32(xi4));
-      vst1_s8(&x[i], vmovn_s16(x_short));
+      x_short = vcombine_s16(vqmovn_s32(xi0), vqmovn_s32(xi4));
+      vst1_s8(&x[i], vqmovn_s16(x_short));
    }
    for (i=0;i<rows;i+=8)
    {
@@ -443,8 +443,8 @@ static inline void sparse_cgemv8x4(float *_out, const opus_int8 *w, const int *i
       int16x8_t x_short;
       xi0 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i])));
       xi4 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i+4])));
-      x_short = vcombine_s16(vmovn_s32(xi0), vmovn_s32(xi4));
-      vst1_s8(&x[i], vmovn_s16(x_short));
+      x_short = vcombine_s16(vqmovn_s32(xi0), vqmovn_s32(xi4));
+      vst1_s8(&x[i], vqmovn_s16(x_short));
    }
    for (i=0;i<rows;i+=8)
    {

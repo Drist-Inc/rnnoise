@@ -279,6 +279,10 @@ int main(void) {
         return 1;
     }
 
+#ifdef USE_PTHREADS
     printf("[PASS] test_rtcd: cold-start thread safety, RTCD mask, and overrides verified.\n");
+#else
+    printf("[PASS] test_rtcd: RTCD mask and overrides verified (threads disabled).\n");
+#endif
     return 0;
 }

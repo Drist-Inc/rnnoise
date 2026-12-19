@@ -35,7 +35,7 @@ extern "C" {
 #endif
 
 #ifndef RNNOISE_EXPORT
-# if defined(WIN32)
+# if defined(_WIN32)
 #  if defined(RNNOISE_BUILD) && defined(DLL_EXPORT)
 #   define RNNOISE_EXPORT __declspec(dllexport)
 #  else
@@ -105,8 +105,9 @@ RNNOISE_EXPORT RNNModel *rnnoise_model_from_buffer(const void *ptr, int len);
 /**
  * Load a model from a file
  *
- * It must be deallocated with rnnoise_model_free() and the file must not be
- * closed until the returned object is destroyed.
+ * The file contents are copied into memory immediately; the caller may close
+ * the FILE* after this call returns. The returned model must be freed with
+ * rnnoise_model_free().
  */
 RNNOISE_EXPORT RNNModel *rnnoise_model_from_file(FILE *f);
 

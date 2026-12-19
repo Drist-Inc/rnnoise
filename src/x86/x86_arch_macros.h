@@ -39,6 +39,12 @@
 # endif
 
 # ifdef OPUS_X86_MAY_HAVE_SSE4_1
+#  ifndef __SSE2__
+#   define __SSE2__
+#  endif
+#  ifndef __SSSE3__
+#   define __SSSE3__
+#  endif
 #  ifndef __SSE4_1__
 #   define __SSE4_1__
 #  endif

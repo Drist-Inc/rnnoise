@@ -54,6 +54,7 @@ static unsigned long long rnn_xgetbv0(void) {
 #endif
 }
 
+#ifdef RNNOISE_ENABLE_TEST_HOOKS
 static unsigned int rnn_compiled_x86_mask(void) {
     unsigned int mask = (1u << 0) | (1u << 1) | (1u << 2);
 #ifdef RNN_HAVE_AVX_VNNI
@@ -64,6 +65,7 @@ static unsigned int rnn_compiled_x86_mask(void) {
 #endif
     return mask;
 }
+#endif
 
 /* Pure, lock-free CPU feature probe with zero mutable shared state
  * (called only during rnnoise_init(), never on the per-frame hot path). */
@@ -158,13 +160,17 @@ static int rnn_detect_x86_arch(void) {
 }
 
 #ifdef RNNOISE_ENABLE_TEST_HOOKS
+#if defined(_MSC_VER)
+static volatile long g_rnnoise_arch_override = -1;
+#else
 static int g_rnnoise_arch_override = -1;
+#endif
 
 static int rnn_load_override(void) {
 #if defined(__GNUC__) || defined(__clang__)
     return __atomic_load_n(&g_rnnoise_arch_override, __ATOMIC_RELAXED);
 #elif defined(_MSC_VER)
-    return (int)InterlockedCompareExchange((volatile long *)&g_rnnoise_arch_override, 0, 0);
+    return (int)_InterlockedCompareExchange(&g_rnnoise_arch_override, 0, 0);
 #else
     return g_rnnoise_arch_override;
 #endif
@@ -174,7 +180,7 @@ static void rnn_store_override(int val) {
 #if defined(__GNUC__) || defined(__clang__)
     __atomic_store_n(&g_rnnoise_arch_override, val, __ATOMIC_RELAXED);
 #elif defined(_MSC_VER)
-    InterlockedExchange((volatile long *)&g_rnnoise_arch_override, (long)val);
+    _InterlockedExchange(&g_rnnoise_arch_override, (long)val);
 #else
     g_rnnoise_arch_override = val;
 #endif
