@@ -338,6 +338,106 @@ void rnnoise_destroy(DenoiseState *st) {
   free(st);
 }
 
+#if defined(RNNOISE_ENABLE_TEST_HOOKS) && !TRAINING
+static int rnnoise_certify_linear_layer(const LinearLayer *layer,
+                                        int *max_pair_sum,
+                                        size_t *int8_pairs_checked) {
+  int i;
+  size_t elem_count = 0;
+  if (layer->nb_inputs <= 0 || layer->nb_inputs > 2048 ||
+      layer->nb_outputs <= 0 || layer->nb_outputs > 8192) {
+    return 1;
+  }
+  if (layer->bias != NULL) {
+    for (i = 0; i < layer->nb_outputs; ++i) {
+      if (!isfinite(layer->bias[i])) return 1;
+    }
+  }
+  if (layer->subias != NULL) {
+    for (i = 0; i < layer->nb_outputs; ++i) {
+      if (!isfinite(layer->subias[i])) return 1;
+    }
+  }
+  if (layer->scale != NULL) {
+    for (i = 0; i < layer->nb_outputs; ++i) {
+      if (!isfinite(layer->scale[i])) return 1;
+    }
+  }
+  if (layer->diag != NULL) {
+    for (i = 0; i < layer->nb_outputs; ++i) {
+      if (!isfinite(layer->diag[i])) return 1;
+    }
+  }
+  if (layer->weights_idx != NULL) {
+    const int *idx = layer->weights_idx;
+    size_t total_blocks = 0;
+    if ((layer->nb_outputs % 8) != 0 || layer->nb_inputs < 4) return 1;
+    for (i = 0; i < layer->nb_outputs; i += 8) {
+      int nb_blocks = *idx++;
+      int b;
+      if (nb_blocks < 0) return 1;
+      for (b = 0; b < nb_blocks; ++b) {
+        int pos = *idx++;
+        if (pos < 0 || pos > layer->nb_inputs - 4 || (pos & 3) != 0) return 1;
+      }
+      total_blocks += (size_t)nb_blocks;
+    }
+    elem_count = total_blocks * 32u;
+  } else {
+    elem_count = (size_t)layer->nb_inputs * (size_t)layer->nb_outputs;
+  }
+  if (layer->weights != NULL) {
+    size_t k;
+    if ((elem_count & 1u) != 0) return 1;
+    for (k = 0; k < elem_count; k += 2) {
+      int w0 = (int)layer->weights[k];
+      int w1 = (int)layer->weights[k + 1];
+      int pos_sum = (w0 > 0 ? w0 : 0) + (w1 > 0 ? w1 : 0);
+      int neg_sum = (w0 < 0 ? -w0 : 0) + (w1 < 0 ? -w1 : 0);
+      int pair_sum = (pos_sum > neg_sum) ? pos_sum : neg_sum;
+      if (pair_sum > *max_pair_sum) *max_pair_sum = pair_sum;
+      if (pair_sum > 129) return 1;
+      (*int8_pairs_checked)++;
+    }
+  }
+  if (layer->float_weights != NULL) {
+    size_t k;
+    for (k = 0; k < elem_count; ++k) {
+      if (!isfinite(layer->float_weights[k])) return 1;
+    }
+  }
+  return 0;
+}
+
+RNNOISE_EXPORT int rnnoise_test_certify_model_weights(const DenoiseState *st,
+                                                      int *max_pair_sum_out,
+                                                      size_t *int8_pairs_checked_out) {
+  const LinearLayer *layers[10];
+  int max_pair_sum = 0;
+  size_t int8_pairs_checked = 0;
+  int i;
+  if (st == NULL) return 1;
+  layers[0] = &st->model.conv1;
+  layers[1] = &st->model.conv2;
+  layers[2] = &st->model.gru1_input;
+  layers[3] = &st->model.gru1_recurrent;
+  layers[4] = &st->model.gru2_input;
+  layers[5] = &st->model.gru2_recurrent;
+  layers[6] = &st->model.gru3_input;
+  layers[7] = &st->model.gru3_recurrent;
+  layers[8] = &st->model.dense_out;
+  layers[9] = &st->model.vad_dense;
+  for (i = 0; i < 10; ++i) {
+    if (rnnoise_certify_linear_layer(layers[i], &max_pair_sum, &int8_pairs_checked) != 0) {
+      return 1;
+    }
+  }
+  if (max_pair_sum_out != NULL) *max_pair_sum_out = max_pair_sum;
+  if (int8_pairs_checked_out != NULL) *int8_pairs_checked_out = int8_pairs_checked;
+  return 0;
+}
+#endif
+
 #if TRAINING
 extern int lowpass;
 extern int band_lp;

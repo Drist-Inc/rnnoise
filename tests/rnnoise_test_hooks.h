@@ -1,6 +1,8 @@
 #ifndef RNNOISE_TEST_HOOKS_H
 #define RNNOISE_TEST_HOOKS_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -18,6 +20,9 @@ int rnnoise_test_get_detected_arch(void);
 unsigned int rnnoise_test_get_supported_mask(void);
 unsigned int rnnoise_test_get_compiled_mask(void);
 int rnnoise_test_get_active_arch(void);
+int rnnoise_test_certify_model_weights(const DenoiseState *st,
+                                       int *max_pair_sum_out,
+                                       size_t *int8_pairs_checked_out);
 
 #ifdef __cplusplus
 }

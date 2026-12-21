@@ -297,13 +297,134 @@ def verify_neon_vdotprod() -> None:
     )
 
 
+def verify_weight_parser_invariants() -> None:
+    """Formal Z3 proofs of arithmetic safety & termination in src/parse_lpcnet_weights.c."""
+    # 1. parse_record framing, non-overflow, and strict termination (src/parse_lpcnet_weights.c:50-72)
+    def build_parse_record_solver(mutant_overflow_check: bool) -> z3.Solver:
+        s = z3.Solver()
+        tag = "mut" if mutant_overflow_check else "ok"
+        length = z3.BitVec(f"pr_len_{tag}", 32)
+        h_size = z3.BitVec(f"pr_size_{tag}", 32)
+        h_block = z3.BitVec(f"pr_blk_{tag}", 32)
+        hdr = z3.BitVecVal(64, 32)  # WEIGHT_BLOCK_SIZE
+
+        s.add(length >= hdr)
+        s.add(h_size > z3.BitVecVal(0, 32))
+        s.add(h_block >= h_size)
+        if mutant_overflow_check:
+            # Classic bug: h.block_size + 64 <= *len can overflow signed int32!
+            s.add(h_block + hdr <= length)
+        else:
+            s.add(h_block <= length - hdr)
+
+        # Exact mathematical (64-bit) checks: no signed 32-bit overflow in (h_block + 64),
+        # strict progress 0 <= new_len < length, and payload + h_size <= base + length.
+        len64 = z3.SignExt(32, length)
+        blk64 = z3.SignExt(32, h_block)
+        sz64 = z3.SignExt(32, h_size)
+        step32 = h_block + hdr
+        step64 = blk64 + z3.BitVecVal(64, 64)
+        new_len32 = length - step32
+        new_len64 = len64 - step64
+
+        safe = z3.And(
+            z3.SignExt(32, step32) == step64,
+            z3.SignExt(32, new_len32) == new_len64,
+            new_len64 >= z3.BitVecVal(0, 64),
+            new_len64 < len64,
+            z3.BitVecVal(64, 64) + sz64 <= len64,
+        )
+        s.add(z3.Not(safe))
+        return s
+
+    require_unsat(
+        build_parse_record_solver(mutant_overflow_check=False),
+        "parse_record framing: 0 <= new_len < len (termination), no s32 overflow, payload in-bounds",
+    )
+    require_sat_mutant(
+        build_parse_record_solver(mutant_overflow_check=True),
+        "parse_record with overflowing (h.block_size + 64 <= len) check",
+    )
+
+    # 2. find_idx_check sparse index bounds, total_blocks overflow, and loop termination (:181-202)
+    def build_idx_solver(mutant_pos_slack: int) -> z3.Solver:
+        s = z3.Solver()
+        tag = f"s{mutant_pos_slack}"
+        nb_in = z3.BitVec(f"idx_nbin_{tag}", 32)
+        remain = z3.BitVec(f"idx_rem_{tag}", 32)
+        nb_blocks = z3.BitVec(f"idx_nblk_{tag}", 32)
+        pos = z3.BitVec(f"idx_pos_{tag}", 32)
+        total_blocks = z3.BitVec(f"idx_tot_{tag}", 32)
+        int_max = z3.BitVecVal(0x7FFFFFFF, 32)
+
+        s.add(nb_in >= z3.BitVecVal(4, 32), nb_in <= z3.BitVecVal(2048, 32))
+        s.add(remain > z3.BitVecVal(0, 32))
+        s.add(nb_blocks >= z3.BitVecVal(0, 32), nb_blocks <= remain - z3.BitVecVal(1, 32))
+        s.add(pos >= z3.BitVecVal(0, 32), pos <= nb_in - z3.BitVecVal(4 - mutant_pos_slack, 32))
+        s.add((pos & z3.BitVecVal(3, 32)) == z3.BitVecVal(0, 32))
+        s.add(total_blocks >= z3.BitVecVal(0, 32))
+        s.add(total_blocks <= (int_max / z3.BitVecVal(32, 32)) - nb_blocks)
+
+        new_remain = remain - (nb_blocks + z3.BitVecVal(1, 32))
+        new_total64 = z3.SignExt(32, total_blocks) + z3.SignExt(32, nb_blocks)
+        elems64 = new_total64 * z3.BitVecVal(32, 64)
+
+        safe = z3.And(
+            pos >= z3.BitVecVal(0, 32),
+            pos + z3.BitVecVal(3, 32) < nb_in,
+            new_remain >= z3.BitVecVal(0, 32),
+            new_remain < remain,
+            elems64 <= z3.BitVecVal(0x7FFFFFFF, 64),
+        )
+        s.add(z3.Not(safe))
+        return s
+
+    require_unsat(
+        build_idx_solver(mutant_pos_slack=0),
+        "find_idx_check: x[pos..pos+3] in-bounds, 32*total_blocks <= INT_MAX, strict termination",
+    )
+    require_sat_mutant(
+        build_idx_solver(mutant_pos_slack=1),
+        "find_idx_check allowing pos <= nb_in - 3 (catches 1-byte over-read in sparse_cgemv8x4)",
+    )
+
+    # 3. mul_size_checked exact 64-bit unsigned overflow check (src/parse_lpcnet_weights.c:40-44)
+    def build_mul_solver(mutant_strict_lt: bool) -> z3.Solver:
+        s = z3.Solver()
+        tag = "mut" if mutant_strict_lt else "ok"
+        a = z3.Int(f"mul_a_{tag}")
+        b = z3.Int(f"mul_b_{tag}")
+        q = z3.Int(f"mul_q_{tag}")
+        size_max = (1 << 64) - 1
+        s.add(a >= 0, a <= size_max, b >= 0, b <= size_max)
+        # Exact definition of unsigned floor division q = SIZE_MAX / a for a > 0
+        s.add(z3.Implies(a > 0, z3.And(q >= 0, a * q <= size_max, a * (q + 1) > size_max)))
+        exact_fits = (a * b <= size_max)
+        if mutant_strict_lt:
+            guarded = z3.Or(a == 0, b < q)
+        else:
+            guarded = z3.Or(a == 0, b <= q)
+        s.add(guarded != exact_fits)
+        return s
+
+    require_unsat(
+        build_mul_solver(mutant_strict_lt=False),
+        "mul_size_checked (64-bit): (a==0 || b<=SIZE_MAX/a) <=> exact a*b <= SIZE_MAX",
+    )
+    require_sat_mutant(
+        build_mul_solver(mutant_strict_lt=True),
+        "mul_size_checked (64-bit) with strict '<' instead of '<=' (rejects valid a=1, b=SIZE_MAX)",
+    )
+
+
 def main() -> int:
-    print(f"RNNoise Z3 SIMD formal verification (Z3 {z3.get_version_string()}):")
+    print(f"RNNoise Z3 SIMD & parser formal verification (Z3 {z3.get_version_string()}):")
     verify_sse2_dpbusds()
     verify_avx2_vs_vnni_dpbusds()
     verify_avx2_vector_ps_to_epi8_pack()
     verify_neon_vdotprod()
-    print("[PASS] verify_simd_z3: all 5 SIMD equivalence proofs Q.E.D. and all 4 mutants refuted.")
+    verify_weight_parser_invariants()
+    print("[PASS] verify_simd_z3: all 8 formal proofs Q.E.D. and all 7 mutants refuted.")
     return 0
 
 

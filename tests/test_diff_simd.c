@@ -506,6 +506,25 @@ int main(void) {
         failed = 1;
     }
 
+    /* Certify that 100% of compiled model weights satisfy the Z3 pmaddubsw/vpdpbusds
+     * pairwise same-sign bound (<= 129), index alignment, and finiteness preconditions. */
+    {
+        DenoiseState *cert_st = rnnoise_create(NULL);
+        int max_pair_sum = -1;
+        size_t int8_pairs = 0;
+        if (!cert_st ||
+            rnnoise_test_certify_model_weights(cert_st, &max_pair_sum, &int8_pairs) != 0 ||
+            int8_pairs == 0) {
+            fprintf(stderr, "[FAIL] Model weight certificate failed (max_pair_sum=%d, pairs=%zu)\n",
+                    max_pair_sum, int8_pairs);
+            failed = 1;
+        } else {
+            printf("Model weight certificate: %zu int8 weight pairs verified, max_pair_sum=%d (<= 129 Z3 precondition)\n",
+                   int8_pairs, max_pair_sum);
+        }
+        rnnoise_destroy(cert_st);
+    }
+
 #ifdef USE_PTHREADS
     rnnoise_test_set_arch_override(RNNOISE_ARCH_AUTO);
     if (test_multithreaded_determinism(in_frames, frame_size) != 0) {
