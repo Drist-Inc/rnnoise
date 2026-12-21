@@ -1,11 +1,16 @@
 /* Layer 1: Guard-page memory safety harness for RNNoise SIMD backends.
  *
- * Places 480-float input and output buffers flush against PROT_NONE guard pages
- * (right-aligned before trailing guard page, left-aligned after leading guard
- * page, unaligned offsets +0/+4/+8/+12/+16/+28, cross-aligned, in-place) AND
- * places DenoiseState itself flush against leading and trailing PROT_NONE guard
- * pages via rnnoise_get_size() + rnnoise_init(). Any 1-byte over-read or
- * over-write triggers immediate SIGSEGV.
+ * Inspired by pg83/str's native guard-page replay (dev/proof/oracle.c + replay.py):
+ *   - Places 480-float input and output buffers flush against PROT_NONE guard pages
+ *     (right-aligned before trailing guard page, left-aligned after leading guard
+ *     page, unaligned offsets +0/+4/+8/+12/+16/+28, cross-aligned, in-place).
+ *   - Places DenoiseState itself flush against leading and trailing PROT_NONE guard
+ *     pages via rnnoise_get_size() + rnnoise_init().
+ *   - Marks the entire input page PROT_READ (hardware read-only) on non-in-place
+ *     calls so any accidental write to `const float *in` triggers immediate SIGSEGV.
+ *   - Fills all untouched bytes in every writable region with 0xA5 canaries and
+ *     pre-poisons out_buf with quiet-NaN before every frame, catching any 1-byte
+ *     intra-page over-write or unwritten output sample.
  */
 
 #ifdef __APPLE__
@@ -30,6 +35,7 @@
 #endif
 
 #define NUM_FRAMES 120
+#define CANARY_BYTE 0xA5u
 
 typedef struct {
     unsigned char *base;
@@ -79,6 +85,60 @@ static void free_guarded_region(GuardedRegion *r) {
     }
 }
 
+static void set_region_prot(const GuardedRegion *r, int prot) {
+    size_t rw_len = (size_t)(r->rw_end - r->rw_start);
+    if (mprotect(r->rw_start, rw_len, prot) != 0) {
+        perror("mprotect(rw)");
+        exit(1);
+    }
+}
+
+static void fill_canaries_around(const GuardedRegion *r, const void *obj, size_t obj_bytes) {
+    const unsigned char *p = (const unsigned char *)obj;
+    size_t lead = (size_t)(p - r->rw_start);
+    size_t tail = (size_t)(r->rw_end - (p + obj_bytes));
+    if (lead > 0) {
+        memset(r->rw_start, CANARY_BYTE, lead);
+    }
+    if (tail > 0) {
+        memset((unsigned char *)p + obj_bytes, CANARY_BYTE, tail);
+    }
+}
+
+static int verify_canaries_around(const GuardedRegion *r,
+                                  const void *obj,
+                                  size_t obj_bytes,
+                                  const char *what,
+                                  const char *arch_name,
+                                  const char *layout_name,
+                                  int frame_idx) {
+    const unsigned char *p = (const unsigned char *)obj;
+    for (const unsigned char *q = r->rw_start; q < p; ++q) {
+        if (*q != CANARY_BYTE) {
+            fprintf(stderr,
+                    "[FAIL] %s leading canary corrupted at -%zuB for %s (%s) frame=%d (got 0x%02x)\n",
+                    what, (size_t)(p - q), arch_name, layout_name, frame_idx, *q);
+            return 1;
+        }
+    }
+    for (const unsigned char *q = p + obj_bytes; q < r->rw_end; ++q) {
+        if (*q != CANARY_BYTE) {
+            fprintf(stderr,
+                    "[FAIL] %s trailing canary corrupted at +%zuB for %s (%s) frame=%d (got 0x%02x)\n",
+                    what, (size_t)(q - (p + obj_bytes)), arch_name, layout_name, frame_idx, *q);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void poison_output_nan(float *buf, int frame_size) {
+    uint32_t qnan = 0x7FC01234u;
+    for (int i = 0; i < frame_size; ++i) {
+        memcpy(&buf[i], &qnan, sizeof(float));
+    }
+}
+
 static uint32_t xorshift32(uint32_t *state) {
     uint32_t x = *state;
     x ^= x << 13;
@@ -101,15 +161,27 @@ static void fill_frame(float *buf, int frame_size, int frame_idx, uint32_t *rng)
 static int run_layout_with_state(int arch,
                                  const char *arch_name,
                                  const char *layout_name,
+                                 const GuardedRegion *st_reg,
                                  DenoiseState *external_state,
+                                 size_t state_size,
+                                 const GuardedRegion *in_reg,
                                  float *in_buf,
+                                 const GuardedRegion *out_reg,
                                  float *out_buf,
                                  int frame_size) {
+    const size_t frame_bytes = (size_t)frame_size * sizeof(float);
+    const int is_inplace = (in_buf == out_buf);
+
     rnnoise_test_set_arch_override(arch);
     DenoiseState *st = external_state;
     if (st != NULL) {
+        fill_canaries_around(st_reg, st, state_size);
         if (rnnoise_init(st, NULL) != 0) {
             fprintf(stderr, "[FAIL] rnnoise_init failed for %s (%s)\n", arch_name, layout_name);
+            return 1;
+        }
+        if (verify_canaries_around(st_reg, st, state_size, "DenoiseState(init)",
+                                   arch_name, layout_name, -1) != 0) {
             return 1;
         }
     } else {
@@ -122,8 +194,22 @@ static int run_layout_with_state(int arch,
 
     uint32_t rng = 0x13579BDFu ^ (uint32_t)(arch * 97 + 17);
     for (int f = 0; f < NUM_FRAMES; ++f) {
+        fill_canaries_around(in_reg, in_buf, frame_bytes);
         fill_frame(in_buf, frame_size, f, &rng);
+
+        if (!is_inplace) {
+            fill_canaries_around(out_reg, out_buf, frame_bytes);
+            poison_output_nan(out_buf, frame_size);
+            /* Lock input page read-only so any write to const input faults immediately. */
+            set_region_prot(in_reg, PROT_READ);
+        }
+
         float vad = rnnoise_process_frame(st, out_buf, in_buf);
+
+        if (!is_inplace) {
+            set_region_prot(in_reg, PROT_READ | PROT_WRITE);
+        }
+
         if (!isfinite(vad) || vad < 0.0f || vad > 1.0f) {
             fprintf(stderr, "[FAIL] invalid VAD=%f for %s (%s) frame=%d\n",
                     vad, arch_name, layout_name, f);
@@ -134,11 +220,25 @@ static int run_layout_with_state(int arch,
         }
         for (int i = 0; i < frame_size; ++i) {
             if (!isfinite(out_buf[i])) {
-                fprintf(stderr, "[FAIL] non-finite output for %s (%s) frame=%d sample=%d\n",
+                fprintf(stderr, "[FAIL] non-finite/unwritten output for %s (%s) frame=%d sample=%d\n",
                         arch_name, layout_name, f, i);
                 if (external_state == NULL) {
                     rnnoise_destroy(st);
                 }
+                return 1;
+            }
+        }
+
+        if (verify_canaries_around(out_reg, out_buf, frame_bytes, "out_buf",
+                                   arch_name, layout_name, f) != 0) {
+            if (external_state == NULL) {
+                rnnoise_destroy(st);
+            }
+            return 1;
+        }
+        if (st != NULL && external_state != NULL) {
+            if (verify_canaries_around(st_reg, st, state_size, "DenoiseState",
+                                       arch_name, layout_name, f) != 0) {
                 return 1;
             }
         }
@@ -181,8 +281,8 @@ int main(void) {
         /* 1. Right-aligned I/O buffers (flush against trailing PROT_NONE page). */
         float *in_right = (float *)(in_reg.rw_end - frame_bytes);
         float *out_right = (float *)(out_reg.rw_end - frame_bytes);
-        if (run_layout_with_state(arch, names[arch], "right-aligned", NULL,
-                                  in_right, out_right, frame_size) != 0) {
+        if (run_layout_with_state(arch, names[arch], "right-aligned", &st_reg, NULL, state_size,
+                                  &in_reg, in_right, &out_reg, out_right, frame_size) != 0) {
             return 1;
         }
         total_layouts++;
@@ -193,42 +293,42 @@ int main(void) {
             snprintf(label, sizeof(label), "left+%zuB", offsets[k]);
             float *in_ptr = (float *)(in_reg.rw_start + offsets[k]);
             float *out_ptr = (float *)(out_reg.rw_start + offsets[k]);
-            if (run_layout_with_state(arch, names[arch], label, NULL,
-                                      in_ptr, out_ptr, frame_size) != 0) {
+            if (run_layout_with_state(arch, names[arch], label, &st_reg, NULL, state_size,
+                                      &in_reg, in_ptr, &out_reg, out_ptr, frame_size) != 0) {
                 return 1;
             }
             total_layouts++;
         }
 
         /* 3. Cross-aligned: input right-aligned, output left+4B. */
-        if (run_layout_with_state(arch, names[arch], "in-right/out-left+4B", NULL,
-                                  in_right, (float *)(out_reg.rw_start + 4u), frame_size) != 0) {
+        if (run_layout_with_state(arch, names[arch], "in-right/out-left+4B", &st_reg, NULL, state_size,
+                                  &in_reg, in_right, &out_reg, (float *)(out_reg.rw_start + 4u), frame_size) != 0) {
             return 1;
         }
         total_layouts++;
 
         /* 4. In-place right-aligned and left-aligned. */
-        if (run_layout_with_state(arch, names[arch], "inplace-right", NULL,
-                                  in_right, in_right, frame_size) != 0) {
+        if (run_layout_with_state(arch, names[arch], "inplace-right", &st_reg, NULL, state_size,
+                                  &in_reg, in_right, &in_reg, in_right, frame_size) != 0) {
             return 1;
         }
         total_layouts++;
 
-        if (run_layout_with_state(arch, names[arch], "inplace-left", NULL,
-                                  (float *)in_reg.rw_start, (float *)in_reg.rw_start, frame_size) != 0) {
+        if (run_layout_with_state(arch, names[arch], "inplace-left", &st_reg, NULL, state_size,
+                                  &in_reg, (float *)in_reg.rw_start, &in_reg, (float *)in_reg.rw_start, frame_size) != 0) {
             return 1;
         }
         total_layouts++;
 
         /* 5. Guard-paged DenoiseState (right-aligned and left-aligned). */
-        if (run_layout_with_state(arch, names[arch], "state-right/io-right", st_right,
-                                  in_right, out_right, frame_size) != 0) {
+        if (run_layout_with_state(arch, names[arch], "state-right/io-right", &st_reg, st_right, state_size,
+                                  &in_reg, in_right, &out_reg, out_right, frame_size) != 0) {
             return 1;
         }
         total_layouts++;
 
-        if (run_layout_with_state(arch, names[arch], "state-left/io-left", st_left,
-                                  (float *)in_reg.rw_start, (float *)out_reg.rw_start, frame_size) != 0) {
+        if (run_layout_with_state(arch, names[arch], "state-left/io-left", &st_reg, st_left, state_size,
+                                  &in_reg, (float *)in_reg.rw_start, &out_reg, (float *)out_reg.rw_start, frame_size) != 0) {
             return 1;
         }
         total_layouts++;
@@ -239,7 +339,7 @@ int main(void) {
     free_guarded_region(&in_reg);
     free_guarded_region(&out_reg);
 
-    printf("[PASS] test_guard_pages: %d layouts (incl. DenoiseState guard pages) x %d frames (0 SIGSEGV, 0 NaN/Inf)\n",
+    printf("[PASS] test_guard_pages: %d layouts (PROT_READ inputs, 0xA5 canaries, NaN poison, DenoiseState guards) x %d frames\n",
            total_layouts, NUM_FRAMES);
     return 0;
 }

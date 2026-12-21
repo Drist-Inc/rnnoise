@@ -16,6 +16,7 @@ option(RNNOISE_BUILD_BENCH "Build RNNoise SIMD micro-benchmark" ${PROJECT_IS_TOP
 option(RNNOISE_ENABLE_TEST_HOOKS "Enable runtime architecture override hooks for testing" OFF)
 option(RNNOISE_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(RNNOISE_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(RNNOISE_REQUIRE_Z3 "Fail configure if Python z3-solver is unavailable for Layer 5 formal SIMD checks" OFF)
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/model_version" _rnnoise_default_model_sha256)
 string(STRIP "${_rnnoise_default_model_sha256}" _rnnoise_default_model_sha256)
@@ -326,9 +327,10 @@ if(RNNOISE_BUILD_TESTS)
         add_test(NAME rnnoise_guard_pages COMMAND test_guard_pages)
     endif()
 
+    find_package(Python3 COMPONENTS Interpreter)
+
     if((_rnnoise_is_x86_64 OR _rnnoise_is_arm64) AND UNIX AND NOT APPLE
             AND NOT RNNOISE_ENABLE_SANITIZERS AND NOT RNNOISE_ENABLE_TSAN)
-        find_package(Python3 COMPONENTS Interpreter)
         if(CMAKE_OBJDUMP)
             set(OBJDUMP_EXECUTABLE "${CMAKE_OBJDUMP}")
         else()
@@ -356,6 +358,28 @@ if(RNNOISE_BUILD_TESTS)
                 COMMAND ${Python3_EXECUTABLE} ${_isa_args}
             )
         endif()
+    endif()
+
+    if(Python3_FOUND AND NOT RNNOISE_ENABLE_SANITIZERS AND NOT RNNOISE_ENABLE_TSAN)
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}" -c "import z3"
+            RESULT_VARIABLE _rnnoise_z3_rc
+            OUTPUT_QUIET
+            ERROR_QUIET
+        )
+        if(_rnnoise_z3_rc EQUAL 0)
+            add_test(
+                NAME rnnoise_z3_simd
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_simd_z3.py"
+            )
+            message(STATUS "RNNoise Formal SIMD Verification: Z3 enabled (rnnoise_z3_simd)")
+        elseif(RNNOISE_REQUIRE_Z3)
+            message(FATAL_ERROR "RNNOISE_REQUIRE_Z3=ON, but Python module 'z3' is not installed")
+        else()
+            message(STATUS "RNNoise Formal SIMD Verification: Python z3 not found, skipping rnnoise_z3_simd")
+        endif()
+    elseif(RNNOISE_REQUIRE_Z3 AND NOT RNNOISE_ENABLE_SANITIZERS AND NOT RNNOISE_ENABLE_TSAN)
+        message(FATAL_ERROR "RNNOISE_REQUIRE_Z3=ON, but Python3 interpreter was not found")
     endif()
 endif()
 

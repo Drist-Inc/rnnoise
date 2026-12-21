@@ -382,12 +382,16 @@ static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale,
    int i, j;
    opus_int32 x_int[MAX_INPUTS/4];
    opus_int8 *x = (opus_int8*) x_int;
-   const float32x4_t const127 = vdupq_n_f32(127.);
+   const float32x4_t const127 = vdupq_n_f32(127.f);
+   const float32x4_t min_in = vdupq_n_f32(-1.f);
+   const float32x4_t max_in = vdupq_n_f32(1.f);
    for (i=0;i<cols;i+=8) {
       int32x4_t xi0, xi4;
       int16x8_t x_short;
-      xi0 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i])));
-      xi4 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i+4])));
+      float32x4_t xf0 = vmaxq_f32(min_in, vminq_f32(max_in, vld1q_f32(&_x[i])));
+      float32x4_t xf4 = vmaxq_f32(min_in, vminq_f32(max_in, vld1q_f32(&_x[i+4])));
+      xi0 = vcvtnq_s32_f32(vmulq_f32(const127, xf0));
+      xi4 = vcvtnq_s32_f32(vmulq_f32(const127, xf4));
       x_short = vcombine_s16(vqmovn_s32(xi0), vqmovn_s32(xi4));
       vst1_s8(&x[i], vqmovn_s16(x_short));
    }
@@ -437,12 +441,16 @@ static inline void sparse_cgemv8x4(float *_out, const opus_int8 *w, const int *i
    int i, j;
    opus_int32 x_int[MAX_INPUTS/4];
    opus_int8 *x = (opus_int8*) x_int;
-   const float32x4_t const127 = vdupq_n_f32(127.);
+   const float32x4_t const127 = vdupq_n_f32(127.f);
+   const float32x4_t min_in = vdupq_n_f32(-1.f);
+   const float32x4_t max_in = vdupq_n_f32(1.f);
    for (i=0;i<cols;i+=8) {
       int32x4_t xi0, xi4;
       int16x8_t x_short;
-      xi0 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i])));
-      xi4 = vcvtnq_s32_f32(vmulq_f32(const127, vld1q_f32(&_x[i+4])));
+      float32x4_t xf0 = vmaxq_f32(min_in, vminq_f32(max_in, vld1q_f32(&_x[i])));
+      float32x4_t xf4 = vmaxq_f32(min_in, vminq_f32(max_in, vld1q_f32(&_x[i+4])));
+      xi0 = vcvtnq_s32_f32(vmulq_f32(const127, xf0));
+      xi4 = vcvtnq_s32_f32(vmulq_f32(const127, xf4));
       x_short = vcombine_s16(vqmovn_s32(xi0), vqmovn_s32(xi4));
       vst1_s8(&x[i], vqmovn_s16(x_short));
    }

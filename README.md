@@ -11,11 +11,12 @@ Standalone CMake build of RNNoise 0.2 (`xiph/rnnoise` commit `70f1d256acd4b34a57
   - Dispatches `compute_linear`, `compute_activation`, and `compute_conv2d` via cached RTCD bitmask.
 - **ARM64 NEON**: automatically enabled on `aarch64` / `arm64` (Linux, macOS Apple Silicon, Android `arm64-v8a`, Windows ARM64) via `src/vec_neon.h`.
 - **Fine pitch batching** in `src/pitch.c`: batches 4 lags through `xcorr_kernel` while preserving each sum's exact accumulation order.
-- **4-layer SIMD validation** in `tests/`:
-  1. `test_guard_pages.c`: `mmap` + `mprotect(PROT_NONE)` guard-page harness around both I/O buffers (right-aligned, left-aligned, unaligned offsets `+0/+4/+8/+12/+16/+28`, cross-aligned, in-place) and `DenoiseState` itself (`rnnoise_get_size()` + `rnnoise_init()`).
+- **5-layer SIMD validation** in `tests/` (inspired by `pg83/str`):
+  1. `test_guard_pages.c`: `mmap` + `mprotect(PROT_NONE)` guard-page harness around both I/O buffers (right-aligned, left-aligned, unaligned offsets `+0/+4/+8/+12/+16/+28`, cross-aligned, in-place) and `DenoiseState` itself (`rnnoise_get_size()` + `rnnoise_init()`), with hardware `PROT_READ` input-page protection, `0xA5` intra-page canaries, and quiet-`NaN` output pre-poisoning.
   2. `test_diff_simd.c`: 720-frame multi-regime differential numerical validator across all host-supported backends (silence, impulses, sines, white noise, speech+noise, bursts, mid-stream `rnnoise_init` reset, subnormals/denormals, full-scale/overdrive), plus 4-thread determinism and `rnnoise_model_from_buffer()` / `rnnoise_model_from_filename()` robustness checks.
-  3. `check_isa.py`: `objdump -d` binary ISA purity check verifying zero SSSE3/SSE4.1/SSE4.2/BMI/AVX2/FMA/VNNI/AVX-512 leaks outside their respective SIMD object files (plus `--arch aarch64` NEON verification).
-  4. `test_rtcd.c` + `bench_rnnoise.c`: RTCD verification against `/proc/cpuinfo` and 3000-frame micro-benchmark with `--assert-speedup` regression gate.
+  3. `check_isa.py`: raw-byte VEX/EVEX `objdump -d` binary ISA purity check verifying zero SSSE3/SSE4.1/SSE4.2/BMI/AVX2/FMA/VNNI/AVX-512 leaks, zero legacy SSE ops inside AVX TUs, `vzeroupper` emission, RTCD symbol completeness, per-object normalized ASM SHA-256 signatures, and built-in raw-byte decoder self-test (plus `--arch aarch64` NEON verification).
+  4. `test_rtcd.c` + `bench_rnnoise.c`: cold-start thread-safe RTCD verification against `/proc/cpuinfo` and 3-round interleaved median micro-benchmark (`CLOCK_PROCESS_CPUTIME_ID`) with `--assert-speedup` regression gate.
+  5. `verify_simd_z3.py`: formal SMT (Z3 BitVec) equivalence proofs (`UNSAT`) for integer SIMD kernels (`SSE2 mm_dpbusds_epi32`, `SSSE3/AVX2 pmaddubsw` vs `VNNI vpdpbusds` under `u<=254` & pairwise bound `<=129`, `AVX2 vector_ps_to_epi8` lane-pack permute `0xD8`, `ARM64 NEON vdotprod` fallback vs `vdotq_s32`) plus mandatory mutant refutation (`SAT` counterexamples). Auto-enabled in `ctest` when Python `z3` is installed (`-DRNNOISE_REQUIRE_Z3=ON` to enforce).
 
 ## Benchmark (AMD Ryzen 9 5950X, 48 kHz, 10 ms frame)
 
