@@ -99,6 +99,8 @@ typedef struct kiss_fft_state{
     arch_fft_state *arch_fft;
 } kiss_fft_state;
 
+extern const kiss_fft_state rnn_kfft;
+
 #if defined(HAVE_ARM_NE10)
 #include "arm/fft_arm.h"
 #endif

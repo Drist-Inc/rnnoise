@@ -247,7 +247,21 @@ void rnn_pitch_xcorr(const opus_val16 *_x, const opus_val16 *_y,
 #endif
    celt_assert(max_pitch>0);
    celt_assert((((unsigned char *)_x-(unsigned char *)NULL)&3)==0);
-   for (i=0;i<max_pitch-3;i+=4)
+   i=0;
+#ifndef FIXED_POINT
+   /* Vectorize across independent lags without reordering each sum. */
+   enum { LAG_BATCH = 24 };
+   for (;i<=max_pitch-LAG_BATCH;i+=LAG_BATCH)
+   {
+      int j,k;
+      opus_val32 sums[LAG_BATCH]={0};
+      for (j=0;j<len;j++)
+         for (k=0;k<LAG_BATCH;k++)
+            sums[k] = MAC16_16(sums[k], _x[j], _y[i+j+k]);
+      RNN_COPY(xcorr+i, sums, LAG_BATCH);
+   }
+#endif
+   for (;i<max_pitch-3;i+=4)
    {
       opus_val32 sum[4]={0,0,0,0};
       xcorr_kernel(_x, _y+i, sum, len);

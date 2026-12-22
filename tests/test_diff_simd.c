@@ -14,6 +14,8 @@
 
 #include "rnnoise.h"
 #include "rnnoise_test_hooks.h"
+#include "../src/kiss_fft.h"
+#include "../src/pitch.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -49,6 +51,49 @@ static uint32_t xorshift32(uint32_t *state) {
 
 static float rand_unit(uint32_t *state) {
     return ((float)(xorshift32(state) & 0xFFFFFFu) / 8388608.0f) - 1.0f;
+}
+
+static int test_fft(void) {
+    /* Copy the plan to exercise the generic butterfly loop as the reference. */
+    kiss_fft_state generic = rnn_kfft;
+    kiss_fft_cpx ref[2 * EXPECTED_FRAME_SIZE], actual[2 * EXPECTED_FRAME_SIZE];
+    uint32_t rng = 0xBA5E1234u;
+    if (generic.nfft != 2 * EXPECTED_FRAME_SIZE) {
+        fprintf(stderr, "[FAIL] Unexpected FFT size %d\n", generic.nfft);
+        return 1;
+    }
+    for (int i = 0; i < generic.nfft; ++i) {
+        ref[i].r = rand_unit(&rng);
+        ref[i].i = rand_unit(&rng);
+    }
+    memcpy(actual, ref, sizeof(ref));
+    rnn_fft_impl(&generic, ref);
+    rnn_fft_impl(&rnn_kfft, actual);
+    if (memcmp(ref, actual, sizeof(ref)) != 0) {
+        fprintf(stderr, "[FAIL] Fixed FFT differs from the generic plan\n");
+        return 1;
+    }
+    return 0;
+}
+
+static int test_pitch_xcorr(void) {
+    enum { length = 240, max_lags = 147 };
+    const int lags[] = {5, 23, 24, 25, 29, max_lags};
+    float x[length], y[length + max_lags - 1], actual[max_lags];
+    uint32_t rng = 0x13572468u;
+    /* Products are exact with or without FMA, but the sums can round. */
+    for (int i = 0; i < length; ++i) x[i] = (int)(rand_unit(&rng) * 4096);
+    for (int i = 0; i < length + max_lags - 1; ++i) y[i] = (int)(rand_unit(&rng) * 4096);
+    for (size_t n = 0; n < sizeof(lags) / sizeof(lags[0]); ++n) {
+        rnn_pitch_xcorr(x, y, actual, length, lags[n]);
+        for (int i = 0; i < lags[n]; ++i) {
+            if (actual[i] != celt_inner_prod(x, y + i, length)) {
+                fprintf(stderr, "[FAIL] Pitch correlation differs at lag %d of %d\n", i, lags[n]);
+                return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static void generate_corpus(float *frames, int num_frames, int frame_size) {
@@ -413,6 +458,7 @@ int main(void) {
         fprintf(stderr, "[FAIL] Expected frame size %d, got %d\n", EXPECTED_FRAME_SIZE, frame_size);
         return 1;
     }
+    if (test_fft() != 0 || test_pitch_xcorr() != 0) return 1;
 
     const size_t total_samples = (size_t)NUM_FRAMES * (size_t)frame_size;
     const unsigned int supported_mask = rnnoise_test_get_supported_mask();

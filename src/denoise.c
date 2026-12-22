@@ -155,7 +155,6 @@ static void interp_band_gain(float *g, const float *bandE) {
 }
 
 extern const float rnn_dct_table[];
-extern const kiss_fft_state rnn_kfft;
 extern const float rnn_half_window[];
 
 static void dct(float *out, const float *in) {

@@ -524,6 +524,19 @@ void rnn_fft_impl(const kiss_fft_state *st,kiss_fft_cpx *fout)
     int i;
     int shift;
 
+#ifndef RADIX_TWO_ONLY
+    /* Expose the fixed 960-point plan's strides and loop bounds to the compiler. */
+    if (st==&rnn_kfft && st->nfft==960)
+    {
+       kf_bfly4(fout, 240, st, 1, 240, 4);
+       kf_bfly4(fout, 60, st, 4, 60, 16);
+       kf_bfly4(fout, 15, st, 16, 15, 64);
+       kf_bfly3(fout, 5, st, 64, 5, 192);
+       kf_bfly5(fout, 1, st, 192, 1, 1);
+       return;
+    }
+#endif
+
     /* st->shift can be -1 */
     shift = st->shift>0 ? st->shift : 0;
 
