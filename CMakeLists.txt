@@ -53,6 +53,8 @@ else()
     FetchContent_Declare(
         rnnoise_model
         URL "${_rnnoise_model_url}"
+        TIMEOUT 300
+        INACTIVITY_TIMEOUT 30
         URL_HASH "SHA256=${RNNOISE_MODEL_SHA256}"
     )
     FetchContent_MakeAvailable(rnnoise_model)
@@ -315,6 +317,7 @@ if(RNNOISE_BUILD_TESTS)
         target_compile_options(test_diff_simd PRIVATE ${_rnnoise_san_flags})
     endif()
     add_test(NAME rnnoise_diff_simd COMMAND test_diff_simd)
+    set_tests_properties(rnnoise_rtcd rnnoise_diff_simd PROPERTIES TIMEOUT 180)
 
     if(UNIX)
         add_executable(test_guard_pages tests/test_guard_pages.c)
@@ -325,6 +328,7 @@ if(RNNOISE_BUILD_TESTS)
             target_compile_options(test_guard_pages PRIVATE ${_rnnoise_san_flags})
         endif()
         add_test(NAME rnnoise_guard_pages COMMAND test_guard_pages)
+        set_tests_properties(rnnoise_guard_pages PROPERTIES TIMEOUT 60)
     endif()
 
     find_package(Python3 COMPONENTS Interpreter)
@@ -357,6 +361,7 @@ if(RNNOISE_BUILD_TESTS)
                 NAME rnnoise_isa_check
                 COMMAND ${Python3_EXECUTABLE} ${_isa_args}
             )
+            set_tests_properties(rnnoise_isa_check PROPERTIES TIMEOUT 180)
         endif()
     endif()
 
@@ -372,6 +377,7 @@ if(RNNOISE_BUILD_TESTS)
                 NAME rnnoise_z3_simd
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_simd_z3.py"
             )
+            set_tests_properties(rnnoise_z3_simd PROPERTIES TIMEOUT 180)
             message(STATUS "RNNoise Formal SIMD Verification: Z3 enabled (rnnoise_z3_simd)")
         elseif(RNNOISE_REQUIRE_Z3)
             message(FATAL_ERROR "RNNOISE_REQUIRE_Z3=ON, but Python module 'z3' is not installed")

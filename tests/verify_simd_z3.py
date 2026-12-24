@@ -55,6 +55,7 @@ def bv_sat_u8_from_s16(x16: z3.BitVecRef) -> z3.BitVecRef:
 
 
 def require_unsat(solver: z3.Solver, label: str) -> None:
+    solver.set(timeout=60_000)
     res = solver.check()
     if res != z3.unsat:
         model_str = f" model={solver.model()}" if res == z3.sat else ""
@@ -64,6 +65,7 @@ def require_unsat(solver: z3.Solver, label: str) -> None:
 
 
 def require_sat_mutant(solver: z3.Solver, label: str) -> None:
+    solver.set(timeout=60_000)
     res = solver.check()
     if res != z3.sat:
         sys.stderr.write(f"[FAIL] Z3 mutant was NOT refuted for {label} (got {res})\n")
