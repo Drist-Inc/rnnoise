@@ -30,30 +30,30 @@ Measured with `tests/bench_rnnoise.c` (Linux Release builds, 48 kHz, 10 ms frame
 
 | Compiler | Backend | Upstream (`70f1d256`) | This fork | Speedup vs upstream | xRealtime (fork) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| GCC 16.2 | C (SSE2) | 133.60 us | 123.22 us | 1.08x (-7.8%) | 81.2x |
-| GCC 16.2 | SSE4.1 | 82.77 us | 69.27 us | 1.19x (-16.3%) | 144.4x |
-| GCC 16.2 | AVX2+FMA | 63.13 us | 46.55 us | 1.36x (-26.3%) | 214.8x |
-| GCC 16.2 | AVX512-VNNI | n/a (best: 63.13 us) | **44.88 us** | **1.41x (-28.9%)** | **222.8x** |
-| Clang 21.1 | C (SSE2) | 125.52 us | 113.44 us | 1.11x (-9.6%) | 88.2x |
-| Clang 21.1 | SSE4.1 | 80.39 us | 66.41 us | 1.21x (-17.4%) | 150.6x |
-| Clang 21.1 | AVX2+FMA | 61.41 us | 45.09 us | 1.36x (-26.6%) | 221.8x |
-| Clang 21.1 | AVX512-VNNI | n/a (best: 61.41 us) | **43.12 us** | **1.42x (-29.8%)** | **231.9x** |
+| GCC 16.2 | C (SSE2) | 133.60 us | 110.04 us | 1.21x (-17.6%) | 90.9x |
+| GCC 16.2 | SSE4.1 | 82.77 us | 69.17 us | 1.20x (-16.4%) | 144.6x |
+| GCC 16.2 | AVX2+FMA | 63.13 us | 46.48 us | 1.36x (-26.4%) | 215.2x |
+| GCC 16.2 | AVX512-VNNI | n/a (best: 63.13 us) | **46.03 us** | **1.37x (-27.1%)** | **217.2x** |
+| Clang 21.1 | C (SSE2) | 125.52 us | 107.98 us | 1.16x (-14.0%) | 92.6x |
+| Clang 21.1 | SSE4.1 | 80.39 us | 64.66 us | 1.24x (-19.6%) | 154.7x |
+| Clang 21.1 | AVX2+FMA | 61.41 us | 44.13 us | 1.39x (-28.1%) | 226.6x |
+| Clang 21.1 | AVX512-VNNI | n/a (best: 61.41 us) | **42.99 us** | **1.43x (-30.0%)** | **232.6x** |
 
 Note: the seven `int8` RNN layers stream 2.80 MB of weights per frame from L3 cache. On Zen 4
 single-core L3 read bandwidth (~135 GB/s), `cgemv8x4` saturates the ~20-21 us L3 ceiling on
 `AVX512-VNNI`, while L1/L2-resident float layers (`conv1`, `dense_out`, `vad_dense`) scale with
-512-bit ZMM FMAs.
+4-accumulator AVX2/AVX-512 FMAs.
 
 ### AMD Ryzen 9 5950X (Zen 3, AVX2, no AVX-512)
 
 | Compiler | Backend | Upstream (`70f1d256`) | This fork | Speedup vs upstream | xRealtime (fork) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| GCC 16.2 | C (SSE2) | 172.73 us | 149.52 us | 1.16x (-13.4%) | 66.9x |
-| GCC 16.2 | SSE4.1 | 104.43 us | 87.40 us | 1.19x (-16.3%) | 114.4x |
-| GCC 16.2 | AVX2+FMA | 81.79 us | **63.71 us** | **1.28x (-22.1%)** | **157.0x** |
-| Clang 23.1 | C (SSE2) | 149.53 us | 140.11 us | 1.07x (-6.3%) | 71.4x |
-| Clang 23.1 | SSE4.1 | 106.80 us | 80.01 us | 1.33x (-25.1%) | 125.0x |
-| Clang 23.1 | AVX2+FMA | 79.17 us | **59.74 us** | **1.33x (-24.5%)** | **167.4x** |
+| GCC 16.2 | C (SSE2) | 172.73 us | 135.92 us | 1.27x (-21.3%) | 73.6x |
+| GCC 16.2 | SSE4.1 | 104.43 us | 87.58 us | 1.19x (-16.1%) | 114.2x |
+| GCC 16.2 | AVX2+FMA | 81.79 us | **61.85 us** | **1.32x (-24.4%)** | **161.7x** |
+| Clang 23.1 | C (SSE2) | 149.53 us | 134.87 us | 1.11x (-9.8%) | 74.1x |
+| Clang 23.1 | SSE4.1 | 106.80 us | 84.13 us | 1.27x (-21.2%) | 118.9x |
+| Clang 23.1 | AVX2+FMA | 79.17 us | **61.16 us** | **1.29x (-22.7%)** | **163.5x** |
 
 ## CMake FetchContent usage
 

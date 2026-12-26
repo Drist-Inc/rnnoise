@@ -92,9 +92,9 @@ def model_sse2_dpbusds(a32: z3.BitVecRef, b32: z3.BitVecRef, src32: z3.BitVecRef
         bh0 = b_lo16 >> z3.BitVecVal(8, 16)
         bh1 = b_hi16 >> z3.BitVecVal(8, 16)
 
-    # al = _mm_srli_epi16(_mm_slli_epi16(a, 8), 8)
-    al0 = z3.LShR(a_lo16 << z3.BitVecVal(8, 16), z3.BitVecVal(8, 16))
-    al1 = z3.LShR(a_hi16 << z3.BitVecVal(8, 16), z3.BitVecVal(8, 16))
+    # al = _mm_and_si128(a, _mm_set1_epi16(0x00FF))
+    al0 = a_lo16 & z3.BitVecVal(0x00FF, 16)
+    al1 = a_hi16 & z3.BitVecVal(0x00FF, 16)
     # bl = _mm_srai_epi16(_mm_slli_epi16(b, 8), 8)
     bl0 = (b_lo16 << z3.BitVecVal(8, 16)) >> z3.BitVecVal(8, 16)
     bl1 = (b_hi16 << z3.BitVecVal(8, 16)) >> z3.BitVecVal(8, 16)

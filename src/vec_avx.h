@@ -408,8 +408,26 @@ static inline __m256 exp8_approx(__m256 X)
 }
 
 static inline void vector_ps_to_epi8(unsigned char *x, const float *_x, int len) {
-    int i;
-    for (i = 0; i < len; i++) {
+    int i = 0;
+    const __m128 const127 = _mm_set1_ps(127.f);
+    const __m128 min_in = _mm_set1_ps(-1.f);
+    const __m128 max_in = _mm_set1_ps(1.f);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i <= len - 8; i += 8) {
+       __m128 xf0 = _mm_loadu_ps(&_x[i]);
+       __m128 xf1 = _mm_loadu_ps(&_x[i + 4]);
+       __m128i xi0, xi1, xp;
+       xf0 = _mm_max_ps(_mm_min_ps(xf0, max_in), min_in);
+       xf1 = _mm_max_ps(_mm_min_ps(xf1, max_in), min_in);
+       xf0 = _mm_add_ps(_mm_mul_ps(xf0, const127), const127);
+       xf1 = _mm_add_ps(_mm_mul_ps(xf1, const127), const127);
+       xi0 = _mm_cvtps_epi32(xf0);
+       xi1 = _mm_cvtps_epi32(xf1);
+       xp = _mm_packs_epi32(xi0, xi1);
+       xp = _mm_packus_epi16(xp, zero);
+       _mm_storel_epi64((__m128i *)(void *)&x[i], xp);
+    }
+    for (; i < len; i++) {
        float v = _x[i];
        if (v < -1.f) v = -1.f;
        else if (v > 1.f) v = 1.f;
@@ -684,9 +702,10 @@ static inline mm256i_emu opus_mm256_dpbusds_epi32(mm256i_emu src, mm256i_emu a, 
 
 static inline __m128i mm_dpbusds_epi32(__m128i src, __m128i a, __m128i b) {
   __m128i ah, al, bh, bl, tmp;
+  const __m128i lo_mask = _mm_set1_epi16(0x00FF);
   ah = _mm_srli_epi16(a, 8);
   bh = _mm_srai_epi16(b, 8);
-  al = _mm_srli_epi16(_mm_slli_epi16(a, 8), 8);
+  al = _mm_and_si128(a, lo_mask);
   bl = _mm_srai_epi16(_mm_slli_epi16(b, 8), 8);
   tmp = _mm_add_epi32(_mm_madd_epi16(ah, bh), _mm_madd_epi16(al, bl));
   return _mm_add_epi32(src, tmp);
@@ -734,6 +753,35 @@ static inline void sgemv(float *out, const float *weights, int rows, int cols, i
      lo = _mm256_castps256_ps128(va0);
      hi = _mm256_extractf128_ps(va0, 1);
      s4 = _mm_add_ps(lo, hi);
+     s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+     s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+     sum = _mm_cvtss_f32(s4);
+     for (; j < cols; j++) sum += weights[j] * x[j];
+     out[0] = sum;
+     return;
+  }
+#else
+  if (rows == 1 && col_stride == 1)
+  {
+     __m128 va0 = _mm_setzero_ps();
+     __m128 va1 = _mm_setzero_ps();
+     __m128 va2 = _mm_setzero_ps();
+     __m128 va3 = _mm_setzero_ps();
+     __m128 s4;
+     float sum;
+     j = 0;
+     for (; j <= cols - 16; j += 16)
+     {
+        va0 = _mm_add_ps(va0, _mm_mul_ps(_mm_loadu_ps(&weights[j]),      _mm_loadu_ps(&x[j])));
+        va1 = _mm_add_ps(va1, _mm_mul_ps(_mm_loadu_ps(&weights[j + 4]),  _mm_loadu_ps(&x[j + 4])));
+        va2 = _mm_add_ps(va2, _mm_mul_ps(_mm_loadu_ps(&weights[j + 8]),  _mm_loadu_ps(&x[j + 8])));
+        va3 = _mm_add_ps(va3, _mm_mul_ps(_mm_loadu_ps(&weights[j + 12]), _mm_loadu_ps(&x[j + 12])));
+     }
+     s4 = _mm_add_ps(_mm_add_ps(va0, va1), _mm_add_ps(va2, va3));
+     for (; j <= cols - 4; j += 4)
+     {
+        s4 = _mm_add_ps(s4, _mm_mul_ps(_mm_loadu_ps(&weights[j]), _mm_loadu_ps(&x[j])));
+     }
      s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
      s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
      sum = _mm_cvtss_f32(s4);
@@ -791,6 +839,29 @@ static inline void sgemv(float *out, const float *weights, int rows, int cols, i
      _mm512_storeu_ps(&out[i], vy0);
   }
 #else
+#ifdef __AVX__
+  for (; i <= rows - 32; i += 32)
+  {
+     __m256 vy0 = _mm256_setzero_ps();
+     __m256 vy8 = _mm256_setzero_ps();
+     __m256 vy16 = _mm256_setzero_ps();
+     __m256 vy24 = _mm256_setzero_ps();
+     const float *w = &weights[i];
+     for (j = 0; j < cols; j++)
+     {
+        __m256 vxj = _mm256_broadcast_ss(&x[j]);
+        vy0  = _mm256_fmadd_ps(_mm256_loadu_ps(&w[0]),  vxj, vy0);
+        vy8  = _mm256_fmadd_ps(_mm256_loadu_ps(&w[8]),  vxj, vy8);
+        vy16 = _mm256_fmadd_ps(_mm256_loadu_ps(&w[16]), vxj, vy16);
+        vy24 = _mm256_fmadd_ps(_mm256_loadu_ps(&w[24]), vxj, vy24);
+        w += col_stride;
+     }
+     _mm256_storeu_ps(&out[i],      vy0);
+     _mm256_storeu_ps(&out[i + 8],  vy8);
+     _mm256_storeu_ps(&out[i + 16], vy16);
+     _mm256_storeu_ps(&out[i + 24], vy24);
+  }
+#endif
   for (;i<rows-15;i+=16)
   {
      float *y;
