@@ -380,9 +380,23 @@ if(RNNOISE_BUILD_TESTS)
             ERROR_QUIET
         )
         if(_rnnoise_z3_rc EQUAL 0)
+            set(_z3_args
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_simd_z3.py"
+            )
+            if((_rnnoise_is_x86_64 OR _rnnoise_is_arm64) AND UNIX AND NOT APPLE AND OBJDUMP_EXECUTABLE)
+                list(APPEND _z3_args
+                    --objdump "${OBJDUMP_EXECUTABLE}"
+                    --archive $<TARGET_FILE:rnnoise>
+                )
+                if(_rnnoise_is_arm64)
+                    list(APPEND _z3_args --arch aarch64)
+                else()
+                    list(APPEND _z3_args --arch x86_64)
+                endif()
+            endif()
             add_test(
                 NAME rnnoise_z3_simd
-                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_simd_z3.py"
+                COMMAND "${Python3_EXECUTABLE}" ${_z3_args}
             )
             set_tests_properties(rnnoise_z3_simd PROPERTIES TIMEOUT 180)
             message(STATUS "RNNoise Formal SIMD Verification: Z3 enabled (rnnoise_z3_simd)")
