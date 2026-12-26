@@ -709,31 +709,40 @@ static inline void sgemv(float *out, const float *weights, int rows, int cols, i
 {
   int i, j;
   i=0;
-#if defined(__AVX512F__) && defined(__AVX512VL__)
+#ifdef __AVX__
   if (rows == 1 && col_stride == 1)
   {
-     __m512 va0 = _mm512_setzero_ps();
-     __m512 va1 = _mm512_setzero_ps();
-     __m512 va2 = _mm512_setzero_ps();
-     __m512 va3 = _mm512_setzero_ps();
+     __m256 va0 = _mm256_setzero_ps();
+     __m256 va1 = _mm256_setzero_ps();
+     __m256 va2 = _mm256_setzero_ps();
+     __m256 va3 = _mm256_setzero_ps();
+     __m128 lo, hi, s4;
+     float sum;
      j = 0;
-     for (; j <= cols - 64; j += 64)
+     for (; j <= cols - 32; j += 32)
      {
-        va0 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j]),      _mm512_loadu_ps(&x[j]),      va0);
-        va1 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j + 16]), _mm512_loadu_ps(&x[j + 16]), va1);
-        va2 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j + 32]), _mm512_loadu_ps(&x[j + 32]), va2);
-        va3 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j + 48]), _mm512_loadu_ps(&x[j + 48]), va3);
+        va0 = _mm256_fmadd_ps(_mm256_loadu_ps(&weights[j]),      _mm256_loadu_ps(&x[j]),      va0);
+        va1 = _mm256_fmadd_ps(_mm256_loadu_ps(&weights[j + 8]),  _mm256_loadu_ps(&x[j + 8]),  va1);
+        va2 = _mm256_fmadd_ps(_mm256_loadu_ps(&weights[j + 16]), _mm256_loadu_ps(&x[j + 16]), va2);
+        va3 = _mm256_fmadd_ps(_mm256_loadu_ps(&weights[j + 24]), _mm256_loadu_ps(&x[j + 24]), va3);
      }
-     va0 = _mm512_add_ps(_mm512_add_ps(va0, va1), _mm512_add_ps(va2, va3));
-     for (; j <= cols - 16; j += 16)
+     va0 = _mm256_add_ps(_mm256_add_ps(va0, va1), _mm256_add_ps(va2, va3));
+     for (; j <= cols - 8; j += 8)
      {
-        va0 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j]), _mm512_loadu_ps(&x[j]), va0);
+        va0 = _mm256_fmadd_ps(_mm256_loadu_ps(&weights[j]), _mm256_loadu_ps(&x[j]), va0);
      }
-     float sum = _mm512_reduce_add_ps(va0);
+     lo = _mm256_castps256_ps128(va0);
+     hi = _mm256_extractf128_ps(va0, 1);
+     s4 = _mm_add_ps(lo, hi);
+     s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+     s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+     sum = _mm_cvtss_f32(s4);
      for (; j < cols; j++) sum += weights[j] * x[j];
      out[0] = sum;
      return;
   }
+#endif
+#if defined(__AVX512F__) && defined(__AVX512VL__)
   for (; i <= rows - 64; i += 64)
   {
      __m512 vy0 = _mm512_setzero_ps();

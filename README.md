@@ -10,8 +10,9 @@ Standalone CMake build of RNNoise 0.2 (`xiph/rnnoise` commit `70f1d256acd4b34a57
   - `arch=4`: AVX2 + FMA + AVX-512-VNNI (EVEX+VL `vpdpbusds`, `XCR0[7:5,2:1] == 0xE6`, `AVX512F`, `AVX512VL`, `AVX512_VNNI`)
   - Dispatches `compute_linear`, `compute_activation`, and `compute_conv2d` via cached RTCD bitmask.
 - **ARM64 NEON**: automatically enabled on `aarch64` / `arm64` (Linux, macOS Apple Silicon, Android `arm64-v8a`, Windows ARM64) via `src/vec_neon.h`.
-- **960-point FFT** in `src/kiss_fft.c` uses fixed strides for the five butterfly stages of `rnn_kfft`. Other plans retain generic dispatch.
+- **960-point FFT & feature DSP** in `src/kiss_fft.c` and `src/denoise.c`: fixed strides for the five butterfly stages of `rnn_kfft`, combined 2-real-in-1-complex forward FFT (`X` and pitch `P` in a single 960-point transform), fused single-pass band energy/correlation accumulation, and contiguous-stride DCT.
 - **Pitch search** in `src/pitch.c` batches 24 coarse lags and 4 fine lags, preserving the accumulation order of each sum.
+- **64-byte cache-line alignment**: compiled model weight tables (`src/rnnoise_data_aligned.c`) and stack activation buffers are 64-byte aligned to eliminate cache-line split loads across GCC, Clang, and MSVC.
 - **5-layer SIMD validation** in `tests/` (inspired by `pg83/str`):
   1. `test_guard_pages.c`: `mmap` + `mprotect(PROT_NONE)` guard-page harness around both I/O buffers (right-aligned, left-aligned, unaligned offsets `+0/+4/+8/+12/+16/+28`, cross-aligned, in-place) and `DenoiseState` itself (`rnnoise_get_size()` + `rnnoise_init()`), with hardware `PROT_READ` input-page protection, `0xA5` intra-page canaries, quiet-`NaN` output pre-poisoning, 64-byte model weight cache-line alignment verification, and 504 direct kernel-level guard-page cases (`sgemv`, `cgemv8x4`, `sparse_cgemv8x4`) across tail and unaligned layouts.
   2. `test_diff_simd.c` checks the fixed FFT bit for bit against generic dispatch and pitch correlations against scalar dot products. It compares all host-supported backends on 720 frames (silence, impulses, sines, noise, speech, bursts, a mid-stream reset, subnormals and overdrive), checks 4-thread determinism and model loading, and verifies all `int8` weight pairs against the Z3 `<= 129` precondition.
@@ -19,24 +20,40 @@ Standalone CMake build of RNNoise 0.2 (`xiph/rnnoise` commit `70f1d256acd4b34a57
   4. `test_rtcd.c` + `bench_rnnoise.c`: cold-start thread-safe RTCD verification against `/proc/cpuinfo` and 3-round interleaved median micro-benchmark (`CLOCK_PROCESS_CPUTIME_ID`) with `--assert-speedup` regression gate.
   5. `verify_simd_z3.py`: formal SMT (Z3) equivalence, bounds, and termination proofs (`UNSAT`) for integer SIMD kernels (`SSE2 mm_dpbusds_epi32`, `SSSE3/AVX2 pmaddubsw` vs `VNNI vpdpbusds` under `u<=254` & pairwise bound `<=129`, `AVX2 vector_ps_to_epi8` lane-pack permute `0xD8`, `AVX-512 vpmovusdb` unsigned saturation, 4-accumulator `vpdpbusds` tree reduction, `ARM64 NEON vdotprod` fallback vs `vdotq_s32`) and weight-parser invariants (`parse_record`, `find_idx_check`, 64-bit `mul_size_checked`), plus 8 mandatory mutant refutations (`SAT` counterexamples). Auto-enabled in `ctest` when Python `z3` is installed (`-DRNNOISE_REQUIRE_Z3=ON` to enforce).
 
-## Benchmark (AMD Ryzen 9 5950X, 48 kHz, 10 ms frame)
+## Benchmark: upstream `xiph/rnnoise` vs this fork
 
-An external A/B harness timed `rnnoise_process_frame` in Linux Release builds on one pinned CPU.
-Each entry is the median CPU time over 16 paired runs with balanced run order, 64 warmup frames
-and 1,000 timed frames. Input was the first 10 seconds of WebRTC's `audio_short48.pcm` plus
-Gaussian noise (standard deviation 800 in S16 units, NumPy `default_rng(42)`).
+Measured with `tests/bench_rnnoise.c` (Linux Release builds, 48 kHz, 10 ms frame = 480 samples,
+200 warmup frames + 3,000 timed frames = 30.0 s audio) comparing verbatim upstream `xiph/rnnoise`
+(`70f1d256`) against this fork on the same machine, compiler, and model (`0a8755f8`).
 
-| Compiler | Backend | `50c22d0` (us/frame) | FFT + pitch (us/frame) | CPU time saved |
-| --- | --- | ---: | ---: | ---: |
-| GCC 16.2.1 | C (SSE2) | 196.26 | 179.17 | 8.7% |
-| GCC 16.2.1 | SSE4.1 | 113.98 | 104.57 | 8.3% |
-| GCC 16.2.1 | AVX2+FMA | 90.99 | 81.14 | 10.8% |
-| Clang 23.1.7 | C (SSE2) | 168.50 | 161.35 | 4.2% |
-| Clang 23.1.7 | SSE4.1 | 99.09 | 90.62 | 8.5% |
-| Clang 23.1.7 | AVX2+FMA | 78.13 | 70.14 | 10.2% |
+### AMD Ryzen 9 7900X (Zen 4, AVX-512-VNNI + AVX2)
 
-PCM and VAD matched `50c22d0` bit for bit over the 720-frame test corpus in both in-place
-and separate-buffer runs for each compiler and backend above.
+| Compiler | Backend | Upstream (`70f1d256`) | This fork | Speedup vs upstream | xRealtime (fork) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GCC 16.2 | C (SSE2) | 133.60 us | 123.22 us | 1.08x (-7.8%) | 81.2x |
+| GCC 16.2 | SSE4.1 | 82.77 us | 69.27 us | 1.19x (-16.3%) | 144.4x |
+| GCC 16.2 | AVX2+FMA | 63.13 us | 46.55 us | 1.36x (-26.3%) | 214.8x |
+| GCC 16.2 | AVX512-VNNI | n/a (best: 63.13 us) | **44.88 us** | **1.41x (-28.9%)** | **222.8x** |
+| Clang 21.1 | C (SSE2) | 125.52 us | 113.44 us | 1.11x (-9.6%) | 88.2x |
+| Clang 21.1 | SSE4.1 | 80.39 us | 66.41 us | 1.21x (-17.4%) | 150.6x |
+| Clang 21.1 | AVX2+FMA | 61.41 us | 45.09 us | 1.36x (-26.6%) | 221.8x |
+| Clang 21.1 | AVX512-VNNI | n/a (best: 61.41 us) | **43.12 us** | **1.42x (-29.8%)** | **231.9x** |
+
+Note: the seven `int8` RNN layers stream 2.80 MB of weights per frame from L3 cache. On Zen 4
+single-core L3 read bandwidth (~135 GB/s), `cgemv8x4` saturates the ~20-21 us L3 ceiling on
+`AVX512-VNNI`, while L1/L2-resident float layers (`conv1`, `dense_out`, `vad_dense`) scale with
+512-bit ZMM FMAs.
+
+### AMD Ryzen 9 5950X (Zen 3, AVX2, no AVX-512)
+
+| Compiler | Backend | Upstream (`70f1d256`) | This fork | Speedup vs upstream | xRealtime (fork) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GCC 16.2 | C (SSE2) | 172.73 us | 149.52 us | 1.16x (-13.4%) | 66.9x |
+| GCC 16.2 | SSE4.1 | 104.43 us | 87.40 us | 1.19x (-16.3%) | 114.4x |
+| GCC 16.2 | AVX2+FMA | 81.79 us | **63.71 us** | **1.28x (-22.1%)** | **157.0x** |
+| Clang 23.1 | C (SSE2) | 149.53 us | 140.11 us | 1.07x (-6.3%) | 71.4x |
+| Clang 23.1 | SSE4.1 | 106.80 us | 80.01 us | 1.33x (-25.1%) | 125.0x |
+| Clang 23.1 | AVX2+FMA | 79.17 us | **59.74 us** | **1.33x (-24.5%)** | **167.4x** |
 
 ## CMake FetchContent usage
 

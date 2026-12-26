@@ -138,16 +138,64 @@ static void compute_band_corr(float *bandE, const kiss_fft_cpx *X, const kiss_ff
   }
 }
 
+static void compute_band_energies_and_corr(float *Ex, float *Ep, float *Exp,
+                                           const kiss_fft_cpx *X, const kiss_fft_cpx *P) {
+  int i;
+  float sumX[NB_BANDS+2] = {0};
+  float sumP[NB_BANDS+2] = {0};
+  float sumXP[NB_BANDS+2] = {0};
+  for (i=0;i<NB_BANDS+1;i++)
+  {
+    int j;
+    int start = eband20ms[i];
+    int band_size = eband20ms[i+1]-start;
+    float inv_size = 1.f / (float)band_size;
+    float sx0 = 0, sx1 = 0, sp0 = 0, sp1 = 0, sxp0 = 0, sxp1 = 0;
+    for (j=0;j<band_size;j++) {
+      float frac = (float)j * inv_size;
+      float one_m_frac = 1.f - frac;
+      float xr = X[start + j].r, xi = X[start + j].i;
+      float pr = P[start + j].r, pi = P[start + j].i;
+      float tx = xr*xr + xi*xi;
+      float tp = pr*pr + pi*pi;
+      float txp = xr*pr + xi*pi;
+      sx0 += one_m_frac * tx;
+      sx1 += frac * tx;
+      sp0 += one_m_frac * tp;
+      sp1 += frac * tp;
+      sxp0 += one_m_frac * txp;
+      sxp1 += frac * txp;
+    }
+    sumX[i] += sx0; sumX[i+1] += sx1;
+    sumP[i] += sp0; sumP[i+1] += sp1;
+    sumXP[i] += sxp0; sumXP[i+1] += sxp1;
+  }
+  sumX[1] = (sumX[0]+sumX[1])*(2.f/3.f);
+  sumX[NB_BANDS] = (sumX[NB_BANDS]+sumX[NB_BANDS+1])*(2.f/3.f);
+  sumP[1] = (sumP[0]+sumP[1])*(2.f/3.f);
+  sumP[NB_BANDS] = (sumP[NB_BANDS]+sumP[NB_BANDS+1])*(2.f/3.f);
+  sumXP[1] = (sumXP[0]+sumXP[1])*(2.f/3.f);
+  sumXP[NB_BANDS] = (sumXP[NB_BANDS]+sumXP[NB_BANDS+1])*(2.f/3.f);
+  for (i=0;i<NB_BANDS;i++)
+  {
+    Ex[i] = sumX[i+1];
+    Ep[i] = sumP[i+1];
+    Exp[i] = sumXP[i+1];
+  }
+}
+
 static void interp_band_gain(float *g, const float *bandE) {
   int i,j;
   RNN_CLEAR(g, FREQ_SIZE);
   for (i=1;i<NB_BANDS;i++)
   {
-    int band_size;
-    band_size = eband20ms[i+1]-eband20ms[i];
+    int start = eband20ms[i];
+    int band_size = eband20ms[i+1]-start;
+    float inv_size = 1.f / (float)band_size;
+    float b0 = bandE[i-1];
+    float db = bandE[i] - b0;
     for (j=0;j<band_size;j++) {
-      float frac = (float)j/band_size;
-      g[eband20ms[i] + j] = (1-frac)*bandE[i-1] + frac*bandE[i];
+      g[start + j] = b0 + ((float)j * inv_size) * db;
     }
   }
   for (j=0;j<eband20ms[1];j++) g[j] = bandE[0];
@@ -158,14 +206,19 @@ extern const float rnn_dct_table[];
 extern const float rnn_half_window[];
 
 static void dct(float *out, const float *in) {
-  int i;
-  for (i=0;i<NB_BANDS;i++) {
-    int j;
-    float sum = 0;
-    for (j=0;j<NB_BANDS;j++) {
-      sum += in[j] * rnn_dct_table[j*NB_BANDS + i];
+  int i, j;
+  /* sqrt(2.0 / 22.0) */
+  const float scale = 0.30151134457776363f;
+  float sum[NB_BANDS] = {0};
+  for (j=0;j<NB_BANDS;j++) {
+    float xj = in[j];
+    const float *row = &rnn_dct_table[j*NB_BANDS];
+    for (i=0;i<NB_BANDS;i++) {
+      sum[i] += xj * row[i];
     }
-    out[i] = sum*sqrt(2./22);
+  }
+  for (i=0;i<NB_BANDS;i++) {
+    out[i] = sum[i] * scale;
   }
 }
 
@@ -195,6 +248,37 @@ static void forward_transform(kiss_fft_cpx *out, const float *in) {
   for (i=0;i<FREQ_SIZE;i++) {
     out[i] = y[i];
   }
+}
+
+static void forward_transform_pair(kiss_fft_cpx *X, kiss_fft_cpx *P,
+                                   const float *x_in, const float *p_in) {
+  int i;
+  kiss_fft_cpx z[WINDOW_SIZE];
+  kiss_fft_cpx y[WINDOW_SIZE];
+  for (i=0;i<WINDOW_SIZE;i++) {
+    z[i].r = x_in[i];
+    z[i].i = p_in[i];
+  }
+  rnn_fft(&rnn_kfft, z, y, 0);
+  /* Two real-input DFTs from one complex DFT: Z[k] = X[k] + j*P[k]. */
+  X[0].r = y[0].r;
+  X[0].i = 0;
+  P[0].r = y[0].i;
+  P[0].i = 0;
+  for (i=1;i<FREQ_SIZE-1;i++) {
+    float yr = y[i].r;
+    float yi = y[i].i;
+    float cr = y[WINDOW_SIZE - i].r;
+    float ci = y[WINDOW_SIZE - i].i;
+    X[i].r = 0.5f * (yr + cr);
+    X[i].i = 0.5f * (yi - ci);
+    P[i].r = 0.5f * (yi + ci);
+    P[i].i = 0.5f * (cr - yr);
+  }
+  X[FREQ_SIZE-1].r = y[FREQ_SIZE-1].r;
+  X[FREQ_SIZE-1].i = 0;
+  P[FREQ_SIZE-1].r = y[FREQ_SIZE-1].i;
+  P[FREQ_SIZE-1].i = 0;
 }
 
 static void inverse_transform(float *out, const kiss_fft_cpx *in) {
@@ -529,13 +613,17 @@ int rnn_compute_frame_features(DenoiseState *st, kiss_fft_cpx *X, kiss_fft_cpx *
   int i;
   float E = 0;
   float Ly[NB_BANDS];
+  float x[WINDOW_SIZE];
   float p[WINDOW_SIZE];
   float pitch_buf[PITCH_BUF_SIZE>>1];
   int pitch_index;
   float gain;
   float *(pre[1]);
   float follow, logMax;
-  rnn_frame_analysis(st, X, Ex, in);
+  RNN_COPY(x, st->analysis_mem, FRAME_SIZE);
+  RNN_COPY(&x[FRAME_SIZE], in, FRAME_SIZE);
+  RNN_COPY(st->analysis_mem, in, FRAME_SIZE);
+  apply_window(x);
   RNN_MOVE(st->pitch_buf, &st->pitch_buf[FRAME_SIZE], PITCH_BUF_SIZE-FRAME_SIZE);
   RNN_COPY(&st->pitch_buf[PITCH_BUF_SIZE-FRAME_SIZE], in, FRAME_SIZE);
   pre[0] = &st->pitch_buf[0];
@@ -551,9 +639,12 @@ int rnn_compute_frame_features(DenoiseState *st, kiss_fft_cpx *X, kiss_fft_cpx *
   for (i=0;i<WINDOW_SIZE;i++)
     p[i] = st->pitch_buf[PITCH_BUF_SIZE-WINDOW_SIZE-pitch_index+i];
   apply_window(p);
-  forward_transform(P, p);
-  compute_band_energy(Ep, P);
-  compute_band_corr(Exp, X, P);
+  forward_transform_pair(X, P, x, p);
+#if TRAINING
+  for (i=lowpass;i<FREQ_SIZE;i++)
+    X[i].r = X[i].i = 0;
+#endif
+  compute_band_energies_and_corr(Ex, Ep, Exp, X, P);
   for (i=0;i<NB_BANDS;i++) Exp[i] = (float)(Exp[i]/sqrt(.001+(double)Ex[i]*(double)Ep[i]));
   dct(&features[NB_BANDS], Exp);
   features[2*NB_BANDS] = .01*(pitch_index-300);
