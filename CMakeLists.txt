@@ -6,6 +6,7 @@ endif()
 
 project(rnnoise VERSION 0.2.0 LANGUAGES C)
 
+include(cmake/ReproducibleBuild.cmake)
 include(FetchContent)
 include(CheckCCompilerFlag)
 include(CheckCSourceCompiles)
