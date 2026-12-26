@@ -45,7 +45,7 @@ include(FetchContent)
 
 FetchContent_Declare(
     rnnoise
-    GIT_REPOSITORY https://github.com/interceo/rnnoise.git
+    GIT_REPOSITORY https://github.com/Drist-Inc/rnnoise.git
     GIT_TAG        main
 )
 # Optional: point to a pre-extracted model directory to avoid downloading the 56 MB weights archive.
