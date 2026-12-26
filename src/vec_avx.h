@@ -38,6 +38,16 @@
 
 #define MAX_INPUTS (2048)
 
+#ifndef RNN_ALIGN64
+#if defined(_MSC_VER)
+#define RNN_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+#define RNN_ALIGN64 __attribute__((aligned(64)))
+#else
+#define RNN_ALIGN64
+#endif
+#endif
+
 #define USE_SU_BIAS
 
 #ifndef __SSE4_1__
@@ -325,6 +335,18 @@ static inline __m256 exp8_approx(__m256 X)
 
 static inline void vector_ps_to_epi8(unsigned char *x, const float *_x, int len) {
     int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+    const __m512 const127_512 = _mm512_set1_ps(127.f);
+    const __m512 min_in_512 = _mm512_set1_ps(-1.f);
+    const __m512 max_in_512 = _mm512_set1_ps(1.f);
+    for (; i <= len - 16; i += 16) {
+       __m512 xf = _mm512_loadu_ps(&_x[i]);
+       xf = _mm512_max_ps(_mm512_min_ps(xf, max_in_512), min_in_512);
+       xf = _mm512_fmadd_ps(xf, const127_512, const127_512);
+       __m512i xi = _mm512_cvtps_epi32(xf);
+       _mm_storeu_si128((__m128i *)(void *)&x[i], _mm512_cvtusepi32_epi8(xi));
+    }
+#endif
     const __m256 const127 = _mm256_set1_ps(127.f);
     const __m256 min_in = _mm256_set1_ps(-1.f);
     const __m256 max_in = _mm256_set1_ps(1.f);
@@ -687,6 +709,79 @@ static inline void sgemv(float *out, const float *weights, int rows, int cols, i
 {
   int i, j;
   i=0;
+#if defined(__AVX512F__) && defined(__AVX512VL__)
+  if (rows == 1 && col_stride == 1)
+  {
+     __m512 va0 = _mm512_setzero_ps();
+     __m512 va1 = _mm512_setzero_ps();
+     __m512 va2 = _mm512_setzero_ps();
+     __m512 va3 = _mm512_setzero_ps();
+     j = 0;
+     for (; j <= cols - 64; j += 64)
+     {
+        va0 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j]),      _mm512_loadu_ps(&x[j]),      va0);
+        va1 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j + 16]), _mm512_loadu_ps(&x[j + 16]), va1);
+        va2 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j + 32]), _mm512_loadu_ps(&x[j + 32]), va2);
+        va3 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j + 48]), _mm512_loadu_ps(&x[j + 48]), va3);
+     }
+     va0 = _mm512_add_ps(_mm512_add_ps(va0, va1), _mm512_add_ps(va2, va3));
+     for (; j <= cols - 16; j += 16)
+     {
+        va0 = _mm512_fmadd_ps(_mm512_loadu_ps(&weights[j]), _mm512_loadu_ps(&x[j]), va0);
+     }
+     float sum = _mm512_reduce_add_ps(va0);
+     for (; j < cols; j++) sum += weights[j] * x[j];
+     out[0] = sum;
+     return;
+  }
+  for (; i <= rows - 64; i += 64)
+  {
+     __m512 vy0 = _mm512_setzero_ps();
+     __m512 vy1 = _mm512_setzero_ps();
+     __m512 vy2 = _mm512_setzero_ps();
+     __m512 vy3 = _mm512_setzero_ps();
+     const float *w = &weights[i];
+     for (j = 0; j < cols; j++)
+     {
+        __m512 vxj = _mm512_set1_ps(x[j]);
+        vy0 = _mm512_fmadd_ps(_mm512_loadu_ps(&w[0]),  vxj, vy0);
+        vy1 = _mm512_fmadd_ps(_mm512_loadu_ps(&w[16]), vxj, vy1);
+        vy2 = _mm512_fmadd_ps(_mm512_loadu_ps(&w[32]), vxj, vy2);
+        vy3 = _mm512_fmadd_ps(_mm512_loadu_ps(&w[48]), vxj, vy3);
+        w += col_stride;
+     }
+     _mm512_storeu_ps(&out[i],      vy0);
+     _mm512_storeu_ps(&out[i + 16], vy1);
+     _mm512_storeu_ps(&out[i + 32], vy2);
+     _mm512_storeu_ps(&out[i + 48], vy3);
+  }
+  for (; i <= rows - 32; i += 32)
+  {
+     __m512 vy0 = _mm512_setzero_ps();
+     __m512 vy1 = _mm512_setzero_ps();
+     const float *w = &weights[i];
+     for (j = 0; j < cols; j++)
+     {
+        __m512 vxj = _mm512_set1_ps(x[j]);
+        vy0 = _mm512_fmadd_ps(_mm512_loadu_ps(&w[0]),  vxj, vy0);
+        vy1 = _mm512_fmadd_ps(_mm512_loadu_ps(&w[16]), vxj, vy1);
+        w += col_stride;
+     }
+     _mm512_storeu_ps(&out[i],      vy0);
+     _mm512_storeu_ps(&out[i + 16], vy1);
+  }
+  for (; i <= rows - 16; i += 16)
+  {
+     __m512 vy0 = _mm512_setzero_ps();
+     const float *w = &weights[i];
+     for (j = 0; j < cols; j++)
+     {
+        vy0 = _mm512_fmadd_ps(_mm512_loadu_ps(w), _mm512_set1_ps(x[j]), vy0);
+        w += col_stride;
+     }
+     _mm512_storeu_ps(&out[i], vy0);
+  }
+#else
   for (;i<rows-15;i+=16)
   {
      float *y;
@@ -709,6 +804,7 @@ static inline void sgemv(float *out, const float *weights, int rows, int cols, i
      _mm256_storeu_ps (&y[0], vy0);
      _mm256_storeu_ps (&y[8], vy8);
   }
+#endif
   for (;i<rows-7;i+=8)
   {
      float *y;
@@ -792,9 +888,41 @@ static inline void sparse_sgemv8x4(float *out, const float *weights, const int *
 static inline void sparse_cgemv8x4(float *_out, const opus_int8 *w, const int *idx, const float *scale, int rows, int cols, const float *_x)
 {
    int i, j;
-   unsigned char x[MAX_INPUTS];
+   RNN_ALIGN64 unsigned char x[MAX_INPUTS];
    /*for (i=0;i<cols;i++) x[i] = 127+floor(.5+127*_x[i]);*/
    vector_ps_to_epi8(x, _x, cols);
+#if defined(__AVXVNNI__) || defined(__AVX512VNNI__)
+   /* Use 4 independent accumulators to hide vpdpbusds 4-5 cycle latency
+    * (whereas AVX2 pmaddubsw+pmaddwd+paddd has only a 1-cycle paddd dependency). */
+   for (i=0;i<rows;i+=8)
+   {
+      int colblocks = *idx++;
+      __m256i vy0 = _mm256_setzero_si256();
+      __m256i vy1 = _mm256_setzero_si256();
+      __m256i vy2 = _mm256_setzero_si256();
+      __m256i vy3 = _mm256_setzero_si256();
+      __m256 vout;
+      j = 0;
+      for (; j <= colblocks - 4; j += 4)
+      {
+         vy0 = opus_mm256_dpbusds_epi32(vy0, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[idx[0]])), _mm256_loadu_si256((const __m256i *)(const void *)(w)));
+         vy1 = opus_mm256_dpbusds_epi32(vy1, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[idx[1]])), _mm256_loadu_si256((const __m256i *)(const void *)(w + 32)));
+         vy2 = opus_mm256_dpbusds_epi32(vy2, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[idx[2]])), _mm256_loadu_si256((const __m256i *)(const void *)(w + 64)));
+         vy3 = opus_mm256_dpbusds_epi32(vy3, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[idx[3]])), _mm256_loadu_si256((const __m256i *)(const void *)(w + 96)));
+         idx += 4;
+         w += 128;
+      }
+      vy0 = _mm256_add_epi32(_mm256_add_epi32(vy0, vy1), _mm256_add_epi32(vy2, vy3));
+      for (; j < colblocks; j++)
+      {
+         vy0 = opus_mm256_dpbusds_epi32(vy0, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[*idx++])), _mm256_loadu_si256((const __m256i *)(const void *)w));
+         w += 32;
+      }
+      vout = _mm256_cvtepi32_ps(vy0);
+      vout = _mm256_mul_ps(vout, _mm256_loadu_ps(&scale[i]));
+      _mm256_storeu_ps(&_out[i], vout);
+   }
+#else
    for (i=0;i<rows;i+=8)
    {
       int colblocks;
@@ -839,13 +967,45 @@ static inline void sparse_cgemv8x4(float *_out, const opus_int8 *w, const int *i
       vout = _mm256_mul_ps(vout, _mm256_loadu_ps(&scale[i]));
       _mm256_storeu_ps(&_out[i], vout);
    }
+#endif
 }
 static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale, int rows, int cols, const float *_x)
 {
    int i, j;
-   unsigned char x[MAX_INPUTS];
+   RNN_ALIGN64 unsigned char x[MAX_INPUTS];
    /*for (i=0;i<cols;i++) x[i] = 127+floor(.5+127*_x[i]);*/
    vector_ps_to_epi8(x, _x, cols);
+#if defined(__AVXVNNI__) || defined(__AVX512VNNI__)
+   /* Single sequential stream through w (optimal for L2/L3 hardware prefetcher)
+    * with 4 independent YMM accumulators to hide vpdpbusds 4-5 cycle latency
+    * without triggering 512-bit frequency downclocking or register-move spills. */
+   for (i=0;i<rows;i+=8)
+   {
+      __m256i vy0 = _mm256_setzero_si256();
+      __m256i vy1 = _mm256_setzero_si256();
+      __m256i vy2 = _mm256_setzero_si256();
+      __m256i vy3 = _mm256_setzero_si256();
+      __m256 vout;
+      j = 0;
+      for (; j <= cols - 16; j += 16)
+      {
+         vy0 = opus_mm256_dpbusds_epi32(vy0, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[j])),      _mm256_loadu_si256((const __m256i *)(const void *)(w)));
+         vy1 = opus_mm256_dpbusds_epi32(vy1, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[j + 4])),  _mm256_loadu_si256((const __m256i *)(const void *)(w + 32)));
+         vy2 = opus_mm256_dpbusds_epi32(vy2, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[j + 8])),  _mm256_loadu_si256((const __m256i *)(const void *)(w + 64)));
+         vy3 = opus_mm256_dpbusds_epi32(vy3, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[j + 12])), _mm256_loadu_si256((const __m256i *)(const void *)(w + 96)));
+         w += 128;
+      }
+      vy0 = _mm256_add_epi32(_mm256_add_epi32(vy0, vy1), _mm256_add_epi32(vy2, vy3));
+      for (; j < cols; j += 4)
+      {
+         vy0 = opus_mm256_dpbusds_epi32(vy0, _mm256_broadcastd_epi32(_mm_loadu_si32(&x[j])), _mm256_loadu_si256((const __m256i *)(const void *)w));
+         w += 32;
+      }
+      vout = _mm256_cvtepi32_ps(vy0);
+      vout = _mm256_mul_ps(vout, _mm256_loadu_ps(&scale[i]));
+      _mm256_storeu_ps(&_out[i], vout);
+   }
+#else
    for (i=0;i<rows;i+=8)
    {
       __m256i vy0;
@@ -888,6 +1048,7 @@ static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale,
       vout = _mm256_mul_ps(vout, _mm256_loadu_ps(&scale[i]));
       _mm256_storeu_ps(&_out[i], vout);
    }
+#endif
 }
 
 #define SCALE (128.f*127.f)

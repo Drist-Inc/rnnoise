@@ -66,8 +66,8 @@ void compute_generic_gru(const LinearLayer *input_weights, const LinearLayer *re
 {
   int i;
   int N;
-  float zrh[3*MAX_RNN_NEURONS_ALL];
-  float recur[3*MAX_RNN_NEURONS_ALL];
+  RNN_ALIGN64 float zrh[3*MAX_RNN_NEURONS_ALL];
+  RNN_ALIGN64 float recur[3*MAX_RNN_NEURONS_ALL];
   float *z;
   float *r;
   float *h;
@@ -96,7 +96,7 @@ void compute_generic_gru(const LinearLayer *input_weights, const LinearLayer *re
 void compute_glu(const LinearLayer *layer, float *output, const float *input, int arch)
 {
    int i;
-   float act2[MAX_INPUTS];
+   RNN_ALIGN64 float act2[MAX_INPUTS];
    celt_assert(layer->nb_inputs == layer->nb_outputs);
    compute_linear(layer, act2, input, arch);
    compute_activation(act2, act2, layer->nb_outputs, ACTIVATION_SIGMOID, arch);
@@ -112,7 +112,7 @@ void compute_glu(const LinearLayer *layer, float *output, const float *input, in
 
 void compute_generic_conv1d(const LinearLayer *layer, float *output, float *mem, const float *input, int input_size, int activation, int arch)
 {
-   float tmp[MAX_CONV_INPUTS_ALL];
+   RNN_ALIGN64 float tmp[MAX_CONV_INPUTS_ALL];
    celt_assert(input != output);
    celt_assert(layer->nb_inputs <= MAX_CONV_INPUTS_ALL);
    if (layer->nb_inputs!=input_size) RNN_COPY(tmp, mem, layer->nb_inputs-input_size);

@@ -339,6 +339,241 @@ int main(void) {
     free_guarded_region(&in_reg);
     free_guarded_region(&out_reg);
 
+    /* 6. Model weight 64-byte cache-line alignment check (zero split loads).
+     *    Skipped under ASan because global redzones intentionally pad static
+     *    arrays to 32-byte boundaries. */
+#if defined(__SANITIZE_ADDRESS__)
+#define RNNOISE_TEST_ASAN_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define RNNOISE_TEST_ASAN_ENABLED 1
+#endif
+#endif
+#ifndef RNNOISE_TEST_ASAN_ENABLED
+    {
+        DenoiseState *st_align = rnnoise_create(NULL);
+        size_t arrays_checked = 0;
+        size_t unaligned = 0;
+        if (!st_align ||
+            rnnoise_test_check_model_alignment(st_align, &arrays_checked, &unaligned) != 0 ||
+            arrays_checked == 0u) {
+            fprintf(stderr,
+                    "[FAIL] Model cache-line alignment check failed: %zu/%zu arrays not 64-byte aligned\n",
+                    unaligned, arrays_checked);
+            if (st_align) rnnoise_destroy(st_align);
+            return 1;
+        }
+        rnnoise_destroy(st_align);
+        printf("Model cache-line alignment: %zu/%zu weight/scale/bias arrays 64-byte aligned (0 cache-line splits)\n",
+               arrays_checked, arrays_checked);
+    }
+#endif
+
+    /* 7. Direct kernel-level guard-page & cache-line boundary tests for compute_linear
+     *    (sgemv, cgemv8x4, sparse_cgemv8x4) across tail/non-multiple-of-64 shapes with
+     *    all inputs PROT_READ and flush against trailing PROT_NONE guard pages. */
+    {
+        GuardedRegion k_in = alloc_guarded_region(4096u);
+        GuardedRegion k_out = alloc_guarded_region(4096u);
+        GuardedRegion k_w = alloc_guarded_region(32768u);
+        GuardedRegion k_sc = alloc_guarded_region(4096u);
+        GuardedRegion k_idx = alloc_guarded_region(4096u);
+        int kernel_cases = 0;
+
+        /* 7a. Float sgemv shapes (covering rows==1 dot, 64/32/16/8/4/1 tails, odd cols). */
+        const int sgemv_shapes[][2] = {
+            {1, 1}, {1, 15}, {1, 16}, {1, 17}, {1, 63}, {1, 64}, {1, 65}, {1, 129},
+            {3, 7}, {7, 13}, {8, 17}, {15, 19}, {16, 21}, {17, 23},
+            {31, 17}, {32, 19}, {33, 21}, {63, 17}, {64, 19}, {65, 21},
+        };
+        const size_t misaligns[4] = {0u, 4u, 32u, 48u};
+        for (size_t s = 0; s < sizeof(sgemv_shapes) / sizeof(sgemv_shapes[0]); ++s) {
+            int rows = sgemv_shapes[s][0];
+            int cols = sgemv_shapes[s][1];
+            size_t in_b = (size_t)cols * sizeof(float);
+            size_t out_b = (size_t)rows * sizeof(float);
+            size_t w_b = (size_t)rows * (size_t)cols * sizeof(float);
+            float ref_out[128];
+
+            for (size_t m = 0; m < 4u; ++m) {
+                /* Right-aligned against trailing PROT_NONE page (m==0) or left+misalign (m>0). */
+                float *p_in = (m == 0u) ? (float *)(k_in.rw_end - in_b)
+                                        : (float *)(k_in.rw_start + misaligns[m]);
+                float *p_out = (m == 0u) ? (float *)(k_out.rw_end - out_b)
+                                         : (float *)(k_out.rw_start + misaligns[m]);
+                float *p_w = (m == 0u) ? (float *)(k_w.rw_end - w_b)
+                                       : (float *)(k_w.rw_start + misaligns[m]);
+
+                set_region_prot(&k_in, PROT_READ | PROT_WRITE);
+                set_region_prot(&k_w, PROT_READ | PROT_WRITE);
+                for (int j = 0; j < cols; ++j) p_in[j] = ((float)((j * 17) % 31) - 15.0f) * 0.05f;
+                for (int k = 0; k < rows * cols; ++k) p_w[k] = ((float)((k * 23) % 29) - 14.0f) * 0.02f;
+                set_region_prot(&k_in, PROT_READ);
+                set_region_prot(&k_w, PROT_READ);
+
+                for (int arch = 0; arch < RNNOISE_ARCH_COUNT; ++arch) {
+                    if ((supported_mask & (1u << arch)) == 0) continue;
+                    fill_canaries_around(&k_out, p_out, out_b);
+                    poison_output_nan(p_out, rows);
+                    rnnoise_test_compute_linear_ex(arch, p_w, NULL, NULL, NULL, NULL,
+                                                   cols, rows, p_out, p_in);
+                    if (verify_canaries_around(&k_out, p_out, out_b, "sgemv_out",
+                                               names[arch], "kernel-guard", (int)s) != 0) {
+                        return 1;
+                    }
+                    if (arch == 0) {
+                        memcpy(ref_out, p_out, out_b);
+                    } else {
+                        for (int r = 0; r < rows; ++r) {
+                            if (!isfinite(p_out[r]) || fabsf(p_out[r] - ref_out[r]) > 1e-4f) {
+                                fprintf(stderr,
+                                        "[FAIL] sgemv(%dx%d, m=%zu) %s mismatch at r=%d: got=%g ref=%g\n",
+                                        rows, cols, m, names[arch], r, p_out[r], ref_out[r]);
+                                return 1;
+                            }
+                        }
+                    }
+                    kernel_cases++;
+                }
+            }
+        }
+
+        /* 7b. Dense int8 cgemv8x4 shapes (rows % 8 == 0, cols % 4 == 0, incl. non-mult-16 tails). */
+        const int cgemv_shapes[][2] = {
+            {8, 4}, {8, 8}, {8, 12}, {8, 16}, {8, 20}, {8, 36},
+            {16, 12}, {24, 20}, {32, 20}, {40, 36},
+        };
+        for (size_t s = 0; s < sizeof(cgemv_shapes) / sizeof(cgemv_shapes[0]); ++s) {
+            int rows = cgemv_shapes[s][0];
+            int cols = cgemv_shapes[s][1];
+            size_t in_b = (size_t)cols * sizeof(float);
+            size_t out_b = (size_t)rows * sizeof(float);
+            size_t w_b = (size_t)rows * (size_t)cols;
+            size_t sc_b = (size_t)rows * sizeof(float);
+            float ref_out[64];
+
+            for (size_t m = 0; m < 4u; ++m) {
+                float *p_in = (m == 0u) ? (float *)(k_in.rw_end - in_b)
+                                        : (float *)(k_in.rw_start + misaligns[m]);
+                float *p_out = (m == 0u) ? (float *)(k_out.rw_end - out_b)
+                                         : (float *)(k_out.rw_start + misaligns[m]);
+                signed char *p_w = (m == 0u) ? (signed char *)(k_w.rw_end - w_b)
+                                             : (signed char *)(k_w.rw_start + misaligns[m]);
+                float *p_sc = (m == 0u) ? (float *)(k_sc.rw_end - sc_b)
+                                        : (float *)(k_sc.rw_start + misaligns[m]);
+
+                set_region_prot(&k_in, PROT_READ | PROT_WRITE);
+                set_region_prot(&k_w, PROT_READ | PROT_WRITE);
+                set_region_prot(&k_sc, PROT_READ | PROT_WRITE);
+                for (int j = 0; j < cols; ++j) p_in[j] = ((float)((j * 13) % 21) - 10.0f) * 0.08f;
+                /* Pairwise |w| <= 60 guarantees Z3 <= 129 precondition. */
+                for (size_t k = 0; k < w_b; ++k) p_w[k] = (signed char)(((k * 31u) % 121u) - 60);
+                for (int r = 0; r < rows; ++r) p_sc[r] = 1.0f / (127.0f * 128.0f);
+                set_region_prot(&k_in, PROT_READ);
+                set_region_prot(&k_w, PROT_READ);
+                set_region_prot(&k_sc, PROT_READ);
+
+                for (int arch = 0; arch < RNNOISE_ARCH_COUNT; ++arch) {
+                    if ((supported_mask & (1u << arch)) == 0) continue;
+                    fill_canaries_around(&k_out, p_out, out_b);
+                    poison_output_nan(p_out, rows);
+                    rnnoise_test_compute_linear_ex(arch, NULL, p_w, NULL, p_sc, NULL,
+                                                   cols, rows, p_out, p_in);
+                    if (verify_canaries_around(&k_out, p_out, out_b, "cgemv_out",
+                                               names[arch], "kernel-guard", (int)s) != 0) {
+                        return 1;
+                    }
+                    if (arch == 0) {
+                        memcpy(ref_out, p_out, out_b);
+                    } else {
+                        for (int r = 0; r < rows; ++r) {
+                            if (!isfinite(p_out[r]) || fabsf(p_out[r] - ref_out[r]) > 1e-4f) {
+                                fprintf(stderr,
+                                        "[FAIL] cgemv8x4(%dx%d, m=%zu) %s mismatch at r=%d: got=%g ref=%g\n",
+                                        rows, cols, m, names[arch], r, p_out[r], ref_out[r]);
+                                return 1;
+                            }
+                        }
+                    }
+                    kernel_cases++;
+                }
+            }
+        }
+
+        /* 7c. Sparse int8 sparse_cgemv8x4 with colblocks = 0, 1, 2, 3, 4, 5 flush against PROT_NONE. */
+        const int sparse_cbs[6] = {0, 1, 2, 3, 4, 5};
+        for (size_t s = 0; s < 6u; ++s) {
+            int cb = sparse_cbs[s];
+            int rows = 16;
+            int cols = 20;
+            size_t in_b = (size_t)cols * sizeof(float);
+            size_t out_b = (size_t)rows * sizeof(float);
+            size_t w_b = (size_t)(2 * cb) * 32u;
+            size_t idx_b = (size_t)(2 * (1 + cb)) * sizeof(int);
+            size_t sc_b = (size_t)rows * sizeof(float);
+            float ref_out[16];
+
+            float *p_in = (float *)(k_in.rw_end - in_b);
+            float *p_out = (float *)(k_out.rw_end - out_b);
+            signed char *p_w = (w_b > 0u) ? (signed char *)(k_w.rw_end - w_b)
+                                          : (signed char *)(k_w.rw_end);
+            int *p_idx = (int *)(k_idx.rw_end - idx_b);
+            float *p_sc = (float *)(k_sc.rw_end - sc_b);
+
+            set_region_prot(&k_in, PROT_READ | PROT_WRITE);
+            set_region_prot(&k_w, PROT_READ | PROT_WRITE);
+            set_region_prot(&k_idx, PROT_READ | PROT_WRITE);
+            set_region_prot(&k_sc, PROT_READ | PROT_WRITE);
+            for (int j = 0; j < cols; ++j) p_in[j] = ((float)((j * 11) % 19) - 9.0f) * 0.09f;
+            for (size_t k = 0; k < w_b; ++k) p_w[k] = (signed char)(((k * 29u) % 121u) - 60);
+            for (int r = 0; r < rows; ++r) p_sc[r] = 1.0f / (127.0f * 128.0f);
+            int *q = p_idx;
+            for (int strip = 0; strip < 2; ++strip) {
+                *q++ = cb;
+                for (int b = 0; b < cb; ++b) {
+                    *q++ = ((b + strip) % (cols / 4)) * 4;
+                }
+            }
+            set_region_prot(&k_in, PROT_READ);
+            set_region_prot(&k_w, PROT_READ);
+            set_region_prot(&k_idx, PROT_READ);
+            set_region_prot(&k_sc, PROT_READ);
+
+            for (int arch = 0; arch < RNNOISE_ARCH_COUNT; ++arch) {
+                if ((supported_mask & (1u << arch)) == 0) continue;
+                fill_canaries_around(&k_out, p_out, out_b);
+                poison_output_nan(p_out, rows);
+                rnnoise_test_compute_linear_ex(arch, NULL, p_w, p_idx, p_sc, NULL,
+                                               cols, rows, p_out, p_in);
+                if (verify_canaries_around(&k_out, p_out, out_b, "sparse_cgemv_out",
+                                           names[arch], "kernel-guard", cb) != 0) {
+                    return 1;
+                }
+                if (arch == 0) {
+                    memcpy(ref_out, p_out, out_b);
+                } else {
+                    for (int r = 0; r < rows; ++r) {
+                        if (!isfinite(p_out[r]) || fabsf(p_out[r] - ref_out[r]) > 1e-4f) {
+                            fprintf(stderr,
+                                    "[FAIL] sparse_cgemv8x4(cb=%d) %s mismatch at r=%d: got=%g ref=%g\n",
+                                    cb, names[arch], r, p_out[r], ref_out[r]);
+                            return 1;
+                        }
+                    }
+                }
+                kernel_cases++;
+            }
+        }
+
+        free_guarded_region(&k_in);
+        free_guarded_region(&k_out);
+        free_guarded_region(&k_w);
+        free_guarded_region(&k_sc);
+        free_guarded_region(&k_idx);
+        printf("Kernel guard-page & cache-line boundary tests: %d cases (sgemv/cgemv8x4/sparse_cgemv8x4) OK\n",
+               kernel_cases);
+    }
+
     printf("[PASS] test_guard_pages: %d layouts (PROT_READ inputs, 0xA5 canaries, NaN poison, DenoiseState guards) x %d frames\n",
            total_layouts, NUM_FRAMES);
     return 0;

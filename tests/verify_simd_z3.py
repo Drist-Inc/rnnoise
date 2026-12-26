@@ -419,14 +419,66 @@ def verify_weight_parser_invariants() -> None:
     )
 
 
+def verify_avx512_vpmovusdb_and_4acc() -> None:
+    """Verify AVX-512 vpmovusdb unsigned-saturating pack and 4-accumulator vpdpbusds."""
+    # 1. _mm512_cvtusepi32_epi8 (vpmovusdb): unsigned 32->8 saturation matches signed clamp_u8
+    #    for all non-negative int32 xi in [0, 2^31 - 1] (contains RNNoise's [0, 254]).
+    def build_vpmovusdb_solver(allow_negative: bool) -> z3.Solver:
+        s = z3.Solver()
+        xi = z3.BitVec(f"zmm_xi_{allow_negative}", 32)
+        if not allow_negative:
+            s.add(xi >= z3.BitVecVal(0, 32))
+        vpmovusdb = z3.Extract(
+            7, 0,
+            z3.If(z3.UGT(xi, z3.BitVecVal(255, 32)), z3.BitVecVal(255, 32), xi),
+        )
+        signed_clamp = z3.Extract(
+            7, 0,
+            z3.If(
+                xi < z3.BitVecVal(0, 32),
+                z3.BitVecVal(0, 32),
+                z3.If(xi > z3.BitVecVal(255, 32), z3.BitVecVal(255, 32), xi),
+            ),
+        )
+        s.add(vpmovusdb != signed_clamp)
+        return s
+
+    require_unsat(
+        build_vpmovusdb_solver(allow_negative=False),
+        "AVX-512 vpmovusdb (_mm512_cvtusepi32_epi8) == signed clamp_u8 for all xi >= 0",
+    )
+    require_sat_mutant(
+        build_vpmovusdb_solver(allow_negative=True),
+        "AVX-512 vpmovusdb without lower-bound clamp (negative xi wraps to 255)",
+    )
+
+    # 2. 4-accumulator tree reduction ((vy0 + vy1) + (vy2 + vy3)) == sequential sum
+    #    with zero int32 overflow/saturation under MAX_INPUTS=2048 (|sum| <= 66,584,576).
+    s = z3.Solver()
+    bound = z3.BitVecVal(2048 * 254 * 128, 34)
+    accs = [z3.BitVec(f"acc4_{k}", 32) for k in range(4)]
+    for a in accs:
+        a34 = z3.SignExt(2, a)
+        s.add(a34 >= -bound, a34 <= bound)
+    tree = (accs[0] + accs[1]) + (accs[2] + accs[3])
+    seq = ((accs[0] + accs[1]) + accs[2]) + accs[3]
+    exact34 = sum(z3.SignExt(2, a) for a in accs)
+    s.add(z3.Or(tree != seq, z3.SignExt(2, tree) != exact34))
+    require_unsat(
+        s,
+        "4-accumulator vpdpbusds tree reduction == sequential int32 sum (no overflow for cols<=2048)",
+    )
+
+
 def main() -> int:
     print(f"RNNoise Z3 SIMD & parser formal verification (Z3 {z3.get_version_string()}):")
     verify_sse2_dpbusds()
     verify_avx2_vs_vnni_dpbusds()
     verify_avx2_vector_ps_to_epi8_pack()
+    verify_avx512_vpmovusdb_and_4acc()
     verify_neon_vdotprod()
     verify_weight_parser_invariants()
-    print("[PASS] verify_simd_z3: all 8 formal proofs Q.E.D. and all 7 mutants refuted.")
+    print("[PASS] verify_simd_z3: all 10 formal proofs Q.E.D. and all 8 mutants refuted.")
     return 0
 
 

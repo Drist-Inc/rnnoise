@@ -435,6 +435,73 @@ RNNOISE_EXPORT int rnnoise_test_certify_model_weights(const DenoiseState *st,
   if (int8_pairs_checked_out != NULL) *int8_pairs_checked_out = int8_pairs_checked;
   return 0;
 }
+
+static void rnnoise_check_ptr_align64(const void *ptr,
+                                      size_t *checked,
+                                      size_t *unaligned) {
+  if (ptr == NULL) return;
+  (*checked)++;
+  if (((uintptr_t)ptr & 63u) != 0u) {
+    (*unaligned)++;
+  }
+}
+
+RNNOISE_EXPORT int rnnoise_test_check_model_alignment(const DenoiseState *st,
+                                                      size_t *arrays_checked_out,
+                                                      size_t *unaligned_out) {
+  const LinearLayer *layers[10];
+  size_t checked = 0;
+  size_t unaligned = 0;
+  int i;
+  if (st == NULL) return 1;
+  layers[0] = &st->model.conv1;
+  layers[1] = &st->model.conv2;
+  layers[2] = &st->model.gru1_input;
+  layers[3] = &st->model.gru1_recurrent;
+  layers[4] = &st->model.gru2_input;
+  layers[5] = &st->model.gru2_recurrent;
+  layers[6] = &st->model.gru3_input;
+  layers[7] = &st->model.gru3_recurrent;
+  layers[8] = &st->model.dense_out;
+  layers[9] = &st->model.vad_dense;
+  for (i = 0; i < 10; ++i) {
+    rnnoise_check_ptr_align64(layers[i]->weights, &checked, &unaligned);
+    rnnoise_check_ptr_align64(layers[i]->float_weights, &checked, &unaligned);
+    rnnoise_check_ptr_align64(layers[i]->scale, &checked, &unaligned);
+    rnnoise_check_ptr_align64(layers[i]->subias, &checked, &unaligned);
+    rnnoise_check_ptr_align64(layers[i]->diag, &checked, &unaligned);
+    rnnoise_check_ptr_align64(layers[i]->weights_idx, &checked, &unaligned);
+    if (layers[i]->nb_outputs >= 16) {
+      rnnoise_check_ptr_align64(layers[i]->bias, &checked, &unaligned);
+    }
+  }
+  if (arrays_checked_out != NULL) *arrays_checked_out = checked;
+  if (unaligned_out != NULL) *unaligned_out = unaligned;
+  return (unaligned == 0u) ? 0 : 1;
+}
+
+RNNOISE_EXPORT void rnnoise_test_compute_linear_ex(int arch,
+                                                   const float *float_weights,
+                                                   const signed char *weights,
+                                                   const int *weights_idx,
+                                                   const float *scale,
+                                                   const float *bias,
+                                                   int nb_inputs,
+                                                   int nb_outputs,
+                                                   float *out,
+                                                   const float *in) {
+  LinearLayer layer;
+  layer.bias = bias;
+  layer.subias = bias;
+  layer.weights = (const opus_int8 *)weights;
+  layer.float_weights = float_weights;
+  layer.weights_idx = weights_idx;
+  layer.diag = NULL;
+  layer.scale = scale;
+  layer.nb_inputs = nb_inputs;
+  layer.nb_outputs = nb_outputs;
+  compute_linear(&layer, out, in, arch);
+}
 #endif
 
 #if TRAINING

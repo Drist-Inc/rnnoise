@@ -23,6 +23,19 @@ int rnnoise_test_get_active_arch(void);
 int rnnoise_test_certify_model_weights(const DenoiseState *st,
                                        int *max_pair_sum_out,
                                        size_t *int8_pairs_checked_out);
+int rnnoise_test_check_model_alignment(const DenoiseState *st,
+                                       size_t *arrays_checked_out,
+                                       size_t *unaligned_out);
+void rnnoise_test_compute_linear_ex(int arch,
+                                    const float *float_weights,
+                                    const signed char *weights,
+                                    const int *weights_idx,
+                                    const float *scale,
+                                    const float *bias,
+                                    int nb_inputs,
+                                    int nb_outputs,
+                                    float *out,
+                                    const float *in);
 
 #ifdef __cplusplus
 }

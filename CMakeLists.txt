@@ -72,7 +72,7 @@ add_library(rnnoise STATIC
     src/pitch.c
     src/rnn.c
     src/rnnoise_tables.c
-    "${_rnnoise_model_src_dir}/rnnoise_data.c"
+    src/rnnoise_data_aligned.c
 )
 add_library(rnnoise::rnnoise ALIAS rnnoise)
 
@@ -179,6 +179,12 @@ if(_rnnoise_is_x86_64)
             COMPILE_OPTIONS "${_rnnoise_sse41_opts}")
         set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
             COMPILE_OPTIONS "${_rnnoise_avx2_opts}")
+
+        check_c_compiler_flag("-malign-data=cacheline" RNNOISE_CC_HAS_ALIGN_DATA_CACHELINE)
+        if(RNNOISE_CC_HAS_ALIGN_DATA_CACHELINE)
+            set_source_files_properties(src/rnnoise_data_aligned.c PROPERTIES
+                COMPILE_OPTIONS "-malign-data=cacheline")
+        endif()
 
         cmake_push_check_state(RESET)
         set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavxvnni -mno-avx512f -mno-bmi -mno-bmi2 -mno-popcnt")

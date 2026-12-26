@@ -31,6 +31,14 @@
 #include <stddef.h>
 #include "opus_types.h"
 
+#if defined(_MSC_VER)
+#define RNN_ALIGN64 __declspec(align(64))
+#elif defined(__GNUC__) || defined(__clang__)
+#define RNN_ALIGN64 __attribute__((aligned(64)))
+#else
+#define RNN_ALIGN64
+#endif
+
 #define ACTIVATION_LINEAR  0
 #define ACTIVATION_SIGMOID 1
 #define ACTIVATION_TANH    2
