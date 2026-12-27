@@ -214,7 +214,7 @@ void rnn_pitch_downsample(celt_sig *x[], opus_val16 *x_lp,
 }
 
 void rnn_pitch_xcorr(const opus_val16 *_x, const opus_val16 *_y,
-      opus_val32 *xcorr, int len, int max_pitch)
+      opus_val32 *xcorr, int len, int max_pitch, int arch)
 {
 
 #if 0 /* This is a simple version of the pitch correlation that should work
@@ -249,6 +249,10 @@ void rnn_pitch_xcorr(const opus_val16 *_x, const opus_val16 *_y,
    celt_assert((((unsigned char *)_x-(unsigned char *)NULL)&3)==0);
    i=0;
 #ifndef FIXED_POINT
+#ifdef RNN_ENABLE_X86_RTCD
+   if (arch >= 2 && max_pitch >= 48)
+      i = rnn_pitch_xcorr_avx2(_x, _y, xcorr, len, max_pitch);
+#endif
    /* Vectorize across independent lags without reordering each sum. */
    enum { LAG_BATCH = 24 };
    for (;i<=max_pitch-LAG_BATCH;i+=LAG_BATCH)
@@ -293,7 +297,7 @@ void rnn_pitch_xcorr(const opus_val16 *_x, const opus_val16 *_y,
 }
 
 void rnn_pitch_search(const opus_val16 *x_lp, opus_val16 *y,
-                  int len, int max_pitch, int *pitch)
+                  int len, int max_pitch, int *pitch, int arch)
 {
    int i, j;
    int lag;
@@ -343,7 +347,7 @@ void rnn_pitch_search(const opus_val16 *x_lp, opus_val16 *y,
 #ifdef FIXED_POINT
    maxcorr =
 #endif
-   rnn_pitch_xcorr(x_lp4, y_lp4, xcorr, len>>2, max_pitch>>2);
+   rnn_pitch_xcorr(x_lp4, y_lp4, xcorr, len>>2, max_pitch>>2, arch);
 
    find_best_pitch(xcorr, y_lp4, len>>2, max_pitch>>2, best_pitch
 #ifdef FIXED_POINT

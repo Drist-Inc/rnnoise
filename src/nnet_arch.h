@@ -57,6 +57,7 @@
 #endif
 
 
+#ifndef RNN_LINEAR_ONLY
 #define MAX_ACTIVATIONS (4096)
 
 static OPUS_INLINE void vec_swish(float *y, const float *x, int N)
@@ -127,6 +128,8 @@ void RTCD_SUF(compute_activation_)(float *output, const float *input, int N, int
 }
 
 
+#endif
+
 void RTCD_SUF(compute_linear_) (const LinearLayer *linear, float *out, const float *in)
 {
    int i, M, N;
@@ -161,6 +164,7 @@ void RTCD_SUF(compute_linear_) (const LinearLayer *linear, float *out, const flo
    }
 }
 
+#ifndef RNN_LINEAR_ONLY
 /* Computes non-padded convolution for input [ ksize1 x in_channels x (len2+ksize2) ],
    kernel [ out_channels x in_channels x ksize1 x ksize2 ],
    storing the output as [ out_channels x len2 ].
@@ -249,6 +253,8 @@ void RTCD_SUF(compute_conv2d_)(const Conv2dLayer *conv, float *out, float *mem, 
      RTCD_SUF(compute_activation_)(&out[i*hstride], &out[i*hstride], height, activation);
    }
 }
+
+#endif
 
 #ifdef GCC_POP_OPTIONS
 #pragma GCC pop_options

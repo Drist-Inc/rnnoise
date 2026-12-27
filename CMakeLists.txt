@@ -123,25 +123,27 @@ if(_rnnoise_is_x86_64)
         src/rtcd_x86.c
         src/x86/nnet_sse4_1.c
         src/x86/nnet_avx2.c
+        src/x86/pitch_avx2.c
     )
     target_compile_definitions(rnnoise PRIVATE RNN_ENABLE_X86_RTCD)
 
     if(MSVC AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
         target_compile_options(rnnoise PRIVATE
-            /clang:-march=x86-64 /clang:-mno-sse3 /clang:-mno-ssse3
+            /clang:-fno-lto /clang:-march=x86-64 /clang:-mno-sse3 /clang:-mno-ssse3
             /clang:-mno-sse4.1 /clang:-mno-sse4.2 /clang:-mno-avx
             /clang:-mno-avx2 /clang:-mno-fma /clang:-mno-avx512f)
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
             COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mssse3;/clang:-msse4.1;/clang:-mno-sse4.2;/clang:-mno-avx;/clang:-mno-fma")
-        set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
+        set_source_files_properties(src/x86/nnet_avx2.c src/x86/pitch_avx2.c PROPERTIES
             COMPILE_OPTIONS "/clang:-march=x86-64;/clang:-mavx2;/clang:-mfma;/clang:-mno-avx512f")
     elseif(MSVC)
+        target_compile_options(rnnoise PRIVATE /GL-)
         # MSVC x64 always guarantees SSE2, but does not predefine __SSE2__/__SSSE3__.
         set_source_files_properties(src/nnet_default.c PROPERTIES
             COMPILE_DEFINITIONS "__SSE2__")
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
             COMPILE_DEFINITIONS "OPUS_X86_MAY_HAVE_SSE4_1")
-        set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
+        set_source_files_properties(src/x86/nnet_avx2.c src/x86/pitch_avx2.c PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2"
             COMPILE_DEFINITIONS "__FMA__")
     else()
@@ -160,7 +162,8 @@ if(_rnnoise_is_x86_64)
             list(APPEND _rnnoise_base_no_isa -mno-avxvnni)
         endif()
 
-        target_compile_options(rnnoise PRIVATE ${_rnnoise_base_no_isa})
+        # Keep the inspected baseline and specialized objects separate at link time.
+        target_compile_options(rnnoise PRIVATE -fno-lto ${_rnnoise_base_no_isa})
 
         set(_rnnoise_sse41_opts
             -march=x86-64 -mssse3 -msse4.1
@@ -177,14 +180,8 @@ if(_rnnoise_is_x86_64)
         endif()
         set_source_files_properties(src/x86/nnet_sse4_1.c PROPERTIES
             COMPILE_OPTIONS "${_rnnoise_sse41_opts}")
-        set_source_files_properties(src/x86/nnet_avx2.c PROPERTIES
+        set_source_files_properties(src/x86/nnet_avx2.c src/x86/pitch_avx2.c PROPERTIES
             COMPILE_OPTIONS "${_rnnoise_avx2_opts}")
-
-        check_c_compiler_flag("-malign-data=cacheline" RNNOISE_CC_HAS_ALIGN_DATA_CACHELINE)
-        if(RNNOISE_CC_HAS_ALIGN_DATA_CACHELINE)
-            set_source_files_properties(src/rnnoise_data_aligned.c PROPERTIES
-                COMPILE_OPTIONS "-malign-data=cacheline")
-        endif()
 
         cmake_push_check_state(RESET)
         set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavxvnni -mno-avx512f -mno-bmi -mno-bmi2 -mno-popcnt")
@@ -237,6 +234,13 @@ if(_rnnoise_is_x86_64)
         endif()
     endif()
 
+    # Pitch correlations must round each product before the add, as on SSE2.
+    if(MSVC)
+        set_property(SOURCE src/x86/pitch_avx2.c APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+    else()
+        set_property(SOURCE src/x86/pitch_avx2.c APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+    endif()
+
     set(_rnnoise_simd_desc "C/SSE2 + SSE4.1 + AVX2+FMA")
     if(_rnnoise_have_avx_vnni)
         string(APPEND _rnnoise_simd_desc " + AVX-VNNI")
@@ -251,7 +255,31 @@ elseif(_rnnoise_is_arm64)
     if(MSVC)
         target_compile_definitions(rnnoise PRIVATE __ARM_NEON)
     endif()
-    if(_rnnoise_test_hooks)
+    if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Android)$")
+        # Clang retains CPU features across -march, and GCC requires a matching pair.
+        target_compile_options(rnnoise PRIVATE -fno-lto -mcpu=generic -march=armv8-a)
+        set(_rnnoise_dotprod_opts -mcpu=generic+dotprod -march=armv8-a+dotprod)
+        cmake_push_check_state(RESET)
+        string(JOIN " " CMAKE_REQUIRED_FLAGS -fno-lto ${_rnnoise_dotprod_opts})
+        check_c_source_compiles("
+            #include <arm_neon.h>
+            #include <sys/auxv.h>
+            #include <asm/hwcap.h>
+            int main(void) {
+                int8x16_t x = vdupq_n_s8(1);
+                return vgetq_lane_s32(vdotq_laneq_s32(vdupq_n_s32(0), x, x, 0), 0)
+                    + (getauxval(AT_HWCAP) & HWCAP_ASIMDDP);
+            }
+        " RNNOISE_CC_HAS_DOTPROD)
+        cmake_pop_check_state()
+        if(RNNOISE_CC_HAS_DOTPROD)
+            message(STATUS "RNNoise SIMD: runtime ARM dotprod detection enabled")
+            target_sources(rnnoise PRIVATE src/nnet_dotprod.c)
+            set_source_files_properties(src/nnet_dotprod.c PROPERTIES COMPILE_OPTIONS "${_rnnoise_dotprod_opts}")
+            target_compile_definitions(rnnoise PRIVATE RNN_HAVE_DOTPROD)
+        endif()
+    endif()
+    if(_rnnoise_test_hooks OR RNNOISE_CC_HAS_DOTPROD)
         target_sources(rnnoise PRIVATE src/rtcd_generic.c)
     endif()
     message(STATUS "RNNoise SIMD: ARM64 NEON enabled (src/vec_neon.h)")
@@ -301,6 +329,9 @@ if(RNNOISE_BUILD_TESTS)
 
     add_executable(test_rtcd tests/test_rtcd.c)
     target_link_libraries(test_rtcd PRIVATE rnnoise::rnnoise)
+    if(_rnnoise_is_arm64 AND RNNOISE_CC_HAS_DOTPROD)
+        target_compile_definitions(test_rtcd PRIVATE RNN_HAVE_DOTPROD)
+    endif()
     if(Threads_FOUND)
         target_link_libraries(test_rtcd PRIVATE Threads::Threads)
         target_compile_definitions(test_rtcd PRIVATE RNNOISE_HAVE_THREADS=1)
@@ -314,6 +345,12 @@ if(RNNOISE_BUILD_TESTS)
 
     add_executable(test_diff_simd tests/test_diff_simd.c)
     target_link_libraries(test_diff_simd PRIVATE rnnoise::rnnoise)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT _rnnoise_san_flags)
+        target_compile_definitions(test_diff_simd PRIVATE RNNOISE_WRAP_HEAP)
+        target_link_options(test_diff_simd PRIVATE
+            LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free
+            LINKER:--wrap=aligned_alloc,--wrap=posix_memalign)
+    endif()
     if(Threads_FOUND)
         target_link_libraries(test_diff_simd PRIVATE Threads::Threads)
         target_compile_definitions(test_diff_simd PRIVATE RNNOISE_HAVE_THREADS=1)

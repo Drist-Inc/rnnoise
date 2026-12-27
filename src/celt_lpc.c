@@ -142,7 +142,7 @@ int rnn_autocorr(
          shift = 0;
    }
 #endif
-   rnn_pitch_xcorr(xptr, xptr, ac, fastN, lag+1);
+   rnn_pitch_xcorr(xptr, xptr, ac, fastN, lag+1, 0);
    for (k=0;k<=lag;k++)
    {
       for (i = k+fastN, d = 0; i < n; i++)

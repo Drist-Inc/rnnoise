@@ -256,9 +256,7 @@ int main(void) {
     const size_t state_size = (size_t)rnnoise_get_size();
     const unsigned int supported_mask = rnnoise_test_get_supported_mask();
 
-    const char *names[RNNOISE_ARCH_COUNT] = {
-        "c", "sse4_1", "avx2", "avx_vnni", "avx512_vnni"
-    };
+    const char *names[RNNOISE_ARCH_COUNT] = RNNOISE_ARCH_NAMES;
     const size_t offsets[6] = {0u, 4u, 8u, 12u, 16u, 28u};
 
     GuardedRegion in_reg = alloc_guarded_region(frame_bytes + 64u);

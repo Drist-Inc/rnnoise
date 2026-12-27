@@ -44,6 +44,10 @@
 #define OPUS_ARCHMASK 7
 int rnn_select_arch(void);
 
+#elif defined(RNN_HAVE_DOTPROD)
+#define OPUS_ARCHMASK 1
+int rnn_select_arch(void);
+
 #else
 #define OPUS_ARCHMASK 0
 

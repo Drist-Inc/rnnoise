@@ -440,6 +440,22 @@ static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale,
       acc2 = vdupq_n_s32(0);
       acc3 = vdupq_n_s32(0);
       j=0;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+      /* One activation load feeds eight dot products without broadcasts. */
+      for (; j <= cols - 16; j += 16)
+      {
+         int8x16_t vx = vld1q_s8(&x[j]);
+         acc0 = vdotq_laneq_s32(acc0, vld1q_s8(w),       vx, 0);
+         acc1 = vdotq_laneq_s32(acc1, vld1q_s8(w + 16),  vx, 0);
+         acc2 = vdotq_laneq_s32(acc2, vld1q_s8(w + 32),  vx, 1);
+         acc3 = vdotq_laneq_s32(acc3, vld1q_s8(w + 48),  vx, 1);
+         acc0 = vdotq_laneq_s32(acc0, vld1q_s8(w + 64),  vx, 2);
+         acc1 = vdotq_laneq_s32(acc1, vld1q_s8(w + 80),  vx, 2);
+         acc2 = vdotq_laneq_s32(acc2, vld1q_s8(w + 96),  vx, 3);
+         acc3 = vdotq_laneq_s32(acc3, vld1q_s8(w + 112), vx, 3);
+         w += 128;
+      }
+#else
       for (;j<cols-4;j+=8)
       {
          int8x16_t vw0, vw1, vw2, vw3, vx0, vx1;
@@ -455,6 +471,7 @@ static inline void cgemv8x4(float *_out, const opus_int8 *w, const float *scale,
          acc3 = vdotprod(acc3, vw3, vx1);
          w += 64;
       }
+#endif
       acc0 = vaddq_s32(acc0, acc2);
       acc1 = vaddq_s32(acc1, acc3);
       for (;j<cols;j+=4)

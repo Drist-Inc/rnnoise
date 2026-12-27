@@ -33,6 +33,28 @@
 #define EXPECTED_FRAME_SIZE 480
 #define PI 3.14159265358979323846
 
+#ifdef RNNOISE_WRAP_HEAP
+/* Only the single-threaded corpus runner arms these linker wrappers. */
+static volatile int in_frame;
+static volatile unsigned heap_calls;
+#define WRAP_HEAP(type, name, args, call) \
+    type __real_##name args; \
+    type __wrap_##name args { \
+        if (in_frame) ++heap_calls; \
+        return __real_##name call; \
+    }
+WRAP_HEAP(void *, malloc, (size_t n), (n))
+WRAP_HEAP(void *, calloc, (size_t n, size_t s), (n, s))
+WRAP_HEAP(void *, realloc, (void *p, size_t n), (p, n))
+WRAP_HEAP(void *, aligned_alloc, (size_t a, size_t n), (a, n))
+WRAP_HEAP(int, posix_memalign, (void **p, size_t a, size_t n), (p, a, n))
+void __real_free(void *p);
+void __wrap_free(void *p) {
+    if (in_frame) ++heap_calls;
+    __real_free(p);
+}
+#endif
+
 typedef struct {
     double max_abs_diff;
     double rms_diff;
@@ -78,19 +100,33 @@ static int test_fft(void) {
 
 static int test_pitch_xcorr(void) {
     enum { length = 240, max_lags = 147 };
-    const int lags[] = {5, 23, 24, 25, 29, max_lags};
+    const int lags[] = {5, 23, 24, 25, 29, 47, 48, 49, 95, 96, 97, max_lags};
     float x[length], y[length + max_lags - 1], actual[max_lags];
     uint32_t rng = 0x13572468u;
+    const int arch = rnnoise_test_get_detected_arch();
     /* Products are exact with or without FMA, but the sums can round. */
     for (int i = 0; i < length; ++i) x[i] = (int)(rand_unit(&rng) * 4096);
     for (int i = 0; i < length + max_lags - 1; ++i) y[i] = (int)(rand_unit(&rng) * 4096);
     for (size_t n = 0; n < sizeof(lags) / sizeof(lags[0]); ++n) {
-        rnn_pitch_xcorr(x, y, actual, length, lags[n]);
+        rnn_pitch_xcorr(x, y, actual, length, lags[n], arch);
         for (int i = 0; i < lags[n]; ++i) {
             if (actual[i] != celt_inner_prod(x, y + i, length)) {
                 fprintf(stderr, "[FAIL] Pitch correlation differs at lag %d of %d\n", i, lags[n]);
                 return 1;
             }
+        }
+    }
+    /* Fractional products expose FMA contraction. Use the library baseline
+     * because the test executable may inherit different floating-point flags. */
+    if (arch >= RNNOISE_ARCH_AVX2) {
+        float ref[max_lags];
+        for (int i = 0; i < length; ++i) x[i] = rand_unit(&rng);
+        for (int i = 0; i < length + max_lags - 1; ++i) y[i] = rand_unit(&rng);
+        rnn_pitch_xcorr(x, y, ref, length, max_lags, RNNOISE_ARCH_C);
+        rnn_pitch_xcorr(x, y, actual, length, max_lags, arch);
+        if (memcmp(ref, actual, sizeof(ref))) {
+            fprintf(stderr, "[FAIL] AVX2 pitch correlation changed rounding\n");
+            return 1;
         }
     }
     return 0;
@@ -202,7 +238,18 @@ static int run_backend(int arch,
         }
         const float *in_buf = in_frames + (size_t)f * (size_t)frame_size;
         float *out_buf = out_frames + (size_t)f * (size_t)frame_size;
+#ifdef RNNOISE_WRAP_HEAP
+        in_frame = 1;
+#endif
         float vad = rnnoise_process_frame(st, out_buf, in_buf);
+#ifdef RNNOISE_WRAP_HEAP
+        in_frame = 0;
+        if (heap_calls) {
+            fprintf(stderr, "[FAIL] %u heap calls on %s frame %d\n", heap_calls, name, f);
+            rnnoise_destroy(st);
+            return 1;
+        }
+#endif
         if (!isfinite(vad) || vad < 0.0f || vad > 1.0f) {
             fprintf(stderr, "[FAIL] non-finite or out-of-range VAD=%f on %s frame %d\n",
                     vad, name, f);
@@ -463,9 +510,7 @@ int main(void) {
     const size_t total_samples = (size_t)NUM_FRAMES * (size_t)frame_size;
     const unsigned int supported_mask = rnnoise_test_get_supported_mask();
 
-    const char *names[RNNOISE_ARCH_COUNT] = {
-        "C/SSE2", "SSE4.1", "AVX2+FMA", "AVX-VNNI", "AVX512-VNNI"
-    };
+    const char *names[RNNOISE_ARCH_COUNT] = RNNOISE_ARCH_NAMES;
 
     float *in_frames = (float *)malloc(total_samples * sizeof(float));
     float *outs[RNNOISE_ARCH_COUNT] = {NULL};
@@ -518,9 +563,16 @@ int main(void) {
             continue;
         }
         DiffMetrics m = compare_outputs(outs[0], vads[0], outs[a], vads[a], NUM_FRAMES, frame_size);
-        printf("%s vs C: max_abs_diff=%.6e (S16) rms_diff=%.6e max_vad_diff=%.6e SNR=%.2f dB\n",
-               names[a], m.max_abs_diff, m.rms_diff, m.max_vad_diff, m.snr_db);
+        printf("%s vs %s: max_abs_diff=%.6e (S16) rms_diff=%.6e max_vad_diff=%.6e SNR=%.2f dB\n",
+               names[a], names[0], m.max_abs_diff, m.rms_diff, m.max_vad_diff, m.snr_db);
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (memcmp(outs[0], outs[a], total_samples * sizeof(float)) ||
+            memcmp(vads[0], vads[a], NUM_FRAMES * sizeof(float))) {
+            fprintf(stderr, "[FAIL] NEON and dotprod audio or VAD differ\n");
+            failed = 1;
+        }
+#endif
         double max_abs = (a == RNNOISE_ARCH_SSE4_1) ? SSE_MAX_ABS_LIMIT : AVX2_MAX_ABS_LIMIT;
         double max_rms = (a == RNNOISE_ARCH_SSE4_1) ? SSE_RMS_DIFF_LIMIT : AVX2_RMS_DIFF_LIMIT;
         double max_vad = (a == RNNOISE_ARCH_SSE4_1) ? SSE_MAX_VAD_LIMIT : AVX2_MAX_VAD_LIMIT;

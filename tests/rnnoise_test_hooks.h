@@ -15,6 +15,14 @@ extern "C" {
 #define RNNOISE_ARCH_AVX512_VNNI 4
 #define RNNOISE_ARCH_COUNT       5
 
+#if defined(__APPLE__) && defined(__ARM_FEATURE_DOTPROD)
+#define RNNOISE_ARCH_NAMES { "NEON+dotprod" }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define RNNOISE_ARCH_NAMES { "NEON", "NEON+dotprod" }
+#else
+#define RNNOISE_ARCH_NAMES { "C/SSE2", "SSE4.1", "AVX2+FMA", "AVX-VNNI", "AVX512-VNNI" }
+#endif
+
 void rnnoise_test_set_arch_override(int arch);
 int rnnoise_test_get_detected_arch(void);
 unsigned int rnnoise_test_get_supported_mask(void);

@@ -156,6 +156,11 @@ void compute_conv2d_c(const Conv2dLayer *conv, float *out, float *mem, const flo
 
 #ifdef RNN_ENABLE_X86_RTCD
 #include "x86/dnn_x86.h"
+#elif defined(RNN_HAVE_DOTPROD)
+void rnn_compute_linear_dotprod(const LinearLayer *linear, float *out, const float *in);
+#define OVERRIDE_COMPUTE_LINEAR
+#define compute_linear(linear, out, in, arch) \
+    ((arch) == 1 ? rnn_compute_linear_dotprod : compute_linear_c)(linear, out, in)
 #endif
 
 #ifndef OVERRIDE_COMPUTE_LINEAR

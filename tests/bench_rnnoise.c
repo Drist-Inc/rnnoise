@@ -150,9 +150,7 @@ int main(int argc, char **argv) {
     }
     fill_bench_audio(audio, BENCH_FRAMES, frame_size);
 
-    const char *names[RNNOISE_ARCH_COUNT] = {
-        "C (SSE2)", "SSE4.1", "AVX2+FMA", "AVX-VNNI", "AVX512-VNNI"
-    };
+    const char *names[RNNOISE_ARCH_COUNT] = RNNOISE_ARCH_NAMES;
     double samples[RNNOISE_ARCH_COUNT][BENCH_ROUNDS];
     double us_per_frame[RNNOISE_ARCH_COUNT] = {0.0};
     volatile float sink = 0.0f;
@@ -174,7 +172,7 @@ int main(int argc, char **argv) {
            WARMUP_FRAMES, BENCH_ROUNDS, BENCH_FRAMES,
            (double)(BENCH_ROUNDS * BENCH_FRAMES) * 0.01);
     printf("%-14s %12s %12s %12s %14s %18s\n",
-           "Backend", "us/frame", "xRealtime", "% of 1 core", "Speedup vs C", "Speedup vs SSE4.1");
+           "Backend", "us/frame", "xRealtime", "% of 1 core", "vs baseline", supported_mask & ~3u ? "vs SSE4.1" : "");
     printf("---------------------------------------------------------------------------------------\n");
 
     for (int arch = 0; arch < RNNOISE_ARCH_COUNT; ++arch) {
@@ -188,19 +186,20 @@ int main(int argc, char **argv) {
         double core_pct = (us / FRAME_DURATION_US) * 100.0;
         double vs_c = us_per_frame[0] / us;
 
-        if (arch >= 1 && us_per_frame[1] > 0.0) {
+        if (arch >= 2 && us_per_frame[1] > 0.0) {
             double vs_sse = us_per_frame[1] / us;
             printf("%-14s %12.2f %11.1fx %11.2f%% %13.2fx %17.2fx\n",
                    names[arch], us, xrt, core_pct, vs_c, vs_sse);
         } else {
             printf("%-14s %12.2f %11.1fx %11.2f%% %13.2fx %18s\n",
-                   names[arch], us, xrt, core_pct, vs_c, "n/a");
+                   names[arch], us, xrt, core_pct, vs_c, supported_mask & ~3u ? "n/a" : "");
         }
     }
 
     int failed = 0;
     int comparisons = 0;
     if (assert_speedup) {
+#if !defined(__aarch64__) && !defined(_M_ARM64)
         if (supported_mask & (1u << RNNOISE_ARCH_SSE4_1)) {
             comparisons++;
             double sse_vs_c = us_per_frame[0] / us_per_frame[1];
@@ -233,9 +232,10 @@ int main(int argc, char **argv) {
                 }
             }
         }
+#endif
         if (!failed) {
             if (comparisons == 0) {
-                printf("\n[SKIP] bench_rnnoise: single-backend target, no SIMD speedup comparison available.\n");
+                printf("\n[SKIP] bench_rnnoise: no speedup gate for this target.\n");
             } else {
                 printf("\n[PASS] bench_rnnoise: SIMD speedup regression gate verified (%d comparisons).\n",
                        comparisons);

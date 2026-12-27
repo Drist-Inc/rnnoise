@@ -68,9 +68,7 @@ const int eband20ms[NB_BANDS+2] = {
 
 struct DenoiseState {
   RNNoise model;
-#if !TRAINING
   int arch;
-#endif
   float analysis_mem[FRAME_SIZE];
   int memid;
   float synthesis_mem[FRAME_SIZE];
@@ -629,7 +627,7 @@ int rnn_compute_frame_features(DenoiseState *st, kiss_fft_cpx *X, kiss_fft_cpx *
   pre[0] = &st->pitch_buf[0];
   rnn_pitch_downsample(pre, pitch_buf, PITCH_BUF_SIZE, 1);
   rnn_pitch_search(pitch_buf+(PITCH_MAX_PERIOD>>1), pitch_buf, PITCH_FRAME_SIZE,
-               PITCH_MAX_PERIOD-3*PITCH_MIN_PERIOD, &pitch_index);
+               PITCH_MAX_PERIOD-3*PITCH_MIN_PERIOD, &pitch_index, st->arch);
   pitch_index = PITCH_MAX_PERIOD-pitch_index;
 
   gain = rnn_remove_doubling(pitch_buf, PITCH_MAX_PERIOD, PITCH_MIN_PERIOD,

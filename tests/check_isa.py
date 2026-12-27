@@ -17,6 +17,7 @@ and mutant self-checks):
        AVX/AVX2, FMA, VNNI, or AVX-512/EVEX.
      - nnet_avx2.c.o contains AVX/AVX2, FMA, and vzeroupper (> 0) and ZERO legacy SSE
        vector ops (no AVX-SSE transition stalls), SSE4.2, BMI, VNNI, or AVX-512/EVEX.
+     - pitch_avx2.c.o is required separately and must not fuse multiply-adds.
      - nnet_avx_vnni.c.o (when built) contains VEX-encoded VNNI, AVX/AVX2, FMA, and
        vzeroupper (> 0), and ZERO EVEX/AVX-512, legacy SSE, SSE4.2, or BMI.
      - nnet_avx512_vnni.c.o (when built) contains EVEX-encoded VNNI, AVX/AVX2, FMA, and
@@ -28,7 +29,7 @@ and mutant self-checks):
      supports incremental proof caching via --cache-dir / RNNOISE_PROOF_CACHE.
 
 On aarch64, verifies that nnet_default.c.o emits NEON vector instructions and defines
-the expected compute_* dispatch symbols.
+the expected compute_* dispatch symbols. Only nnet_dotprod.c.o may use SDOT or UDOT.
 """
 
 import argparse
@@ -62,7 +63,7 @@ RAW_INSN_LINE_RE = re.compile(
 #   "  12a:  4e22cc20   fmla v0.4s, v1.4s, v2.4s"
 AARCH64_INSN_LINE_RE = re.compile(
     r"^\s*[0-9a-fA-F]+:\s+([0-9a-fA-F]{8})\s+"
-    r"(\(bad\)|<unknown>|[a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$"
+    r"(\(bad\)|<unknown>|\.inst|[a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$"
 )
 
 XMM_RE = re.compile(r"\bxmm\d+\b")
@@ -470,7 +471,7 @@ def check_aarch64(objdump: str, archive: str, cache_dir: str = "") -> int:
         print("[PASS] check_isa: AArch64 NEON vectorization & symbols verified (cached).")
         return 0
 
-    counts = defaultdict(lambda: {"total": 0, "neon": 0, "bad": 0})
+    counts = defaultdict(lambda: {"total": 0, "neon": 0, "dot": 0, "bad": 0})
     symbols = defaultdict(set)
     current_obj = None
 
@@ -492,8 +493,10 @@ def check_aarch64(objdump: str, archive: str, cache_dir: str = "") -> int:
         counts[current_obj]["total"] += 1
         mn = m_insn.group(2)
         ops = (m_insn.group(3) or "").strip()
-        if mn.lower() in ("(bad)", "<unknown>"):
+        if mn.lower() in ("(bad)", "<unknown>", ".inst"):
             counts[current_obj]["bad"] += 1
+        if mn.lower().split(".")[0] in ("sdot", "udot"):
+            counts[current_obj]["dot"] += 1
         if AARCH64_NEON_OP_RE.search(ops.lower()):
             counts[current_obj]["neon"] += 1
 
@@ -505,6 +508,16 @@ def check_aarch64(objdump: str, archive: str, cache_dir: str = "") -> int:
         c = counts[obj]
         sig = object_sigs[obj][:12]
         status = "OK"
+        if c["bad"]:
+            status = "FAIL (bad insn)"
+            errors.append(f"{obj}: {c['bad']} undecodable instructions")
+        if pathlib.Path(obj).name in ("nnet_dotprod.c.o", "nnet_dotprod.o"):
+            if not c["dot"] or "rnn_compute_linear_dotprod" not in symbols[obj]:
+                status = "FAIL (missing dotprod)"
+                errors.append(f"{obj}: expected ARM dotprod kernel")
+        elif c["dot"]:
+            status = "FAIL (dotprod leak)"
+            errors.append(f"{obj}: dotprod in baseline object")
         if "nnet_default" in obj:
             saw_nnet_default = True
             if c["neon"] == 0:
@@ -625,7 +638,8 @@ def check_x86_64(
     errors = []
     seen = {
         "sse4_1": False,
-        "avx2": False,
+        "nnet_avx2": False,
+        "pitch_avx2": False,
         "avx_vnni": False,
         "avx512_vnni": False,
         "denoise": False,
@@ -702,21 +716,25 @@ def check_x86_64(
                     f"{obj}: expected AVX/FMA/VEX-VNNI/vzeroupper, got avx={c['avx']} fma={c['fma']} "
                     f"vnni_vex={c['vnni_vex']} vzeroupper={c['vzeroupper']}"
                 )
-        elif "nnet_avx2" in obj:
-            seen["avx2"] = True
+        elif "nnet_avx2" in obj or "pitch_avx2" in obj:
+            pitch = "pitch_avx2" in obj
+            seen["pitch_avx2" if pitch else "nnet_avx2"] = True
             leaks = [
                 f"{k}={s[k]}"
                 for k in ("sse42", "aes", "bmi", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "legacy_sse")
                 if c[k] > 0
             ]
-            missing = [sym for sym in REQUIRED_RTCD_SYMBOLS["nnet_avx2"] if sym not in symbols[obj]]
+            required = ("rnn_pitch_xcorr_avx2",) if pitch else REQUIRED_RTCD_SYMBOLS["nnet_avx2"]
+            missing = [sym for sym in required if sym not in symbols[obj]]
+            if pitch and c["fma"]:
+                leaks.append("fused pitch accumulation")
             if leaks:
                 status = "FAIL (ISA leak)"
                 errors.append(f"{obj}: forbidden ISA in AVX2 TU: {', '.join(leaks)}")
             elif missing:
                 status = "FAIL (missing symbols)"
                 errors.append(f"{obj}: missing RTCD symbols {missing}")
-            elif c["avx"] == 0 or c["fma"] == 0 or c["vzeroupper"] == 0:
+            elif c["avx"] == 0 or (not pitch and c["fma"] == 0) or c["vzeroupper"] == 0:
                 status = "FAIL (missing AVX2/FMA)"
                 errors.append(
                     f"{obj}: expected AVX2, FMA, and vzeroupper, got avx={c['avx']} fma={c['fma']} "
@@ -752,7 +770,7 @@ def check_x86_64(
             f"{c['avx512dq']:>5} {c['vzeroupper']:>4} {sig:>12}  {status}"
         )
 
-    for req in ("denoise", "nnet_default", "rtcd_x86", "sse4_1", "avx2"):
+    for req in ("denoise", "nnet_default", "rtcd_x86", "sse4_1", "nnet_avx2", "pitch_avx2"):
         if not seen[req]:
             errors.append(f"Missing required object member matching '{req}' in archive")
     if expect_avx_vnni and not seen["avx_vnni"]:

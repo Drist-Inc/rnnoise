@@ -9,6 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef RNN_HAVE_DOTPROD
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
+
 #if defined(RNNOISE_HAVE_THREADS) && !defined(_WIN32)
 #include <pthread.h>
 #define USE_PTHREADS 1
@@ -130,20 +135,8 @@ static int cpuinfo_has_flag(const char *flag) {
 #endif
 
 static const char *arch_name(int arch) {
-    switch (arch) {
-    case RNNOISE_ARCH_C:
-        return "C/SSE2";
-    case RNNOISE_ARCH_SSE4_1:
-        return "SSE4.1";
-    case RNNOISE_ARCH_AVX2:
-        return "AVX2+FMA";
-    case RNNOISE_ARCH_AVX_VNNI:
-        return "AVX-VNNI";
-    case RNNOISE_ARCH_AVX512_VNNI:
-        return "AVX512-VNNI";
-    default:
-        return "UNKNOWN";
-    }
+    static const char *names[RNNOISE_ARCH_COUNT] = RNNOISE_ARCH_NAMES;
+    return arch >= 0 && arch < RNNOISE_ARCH_COUNT && names[arch] ? names[arch] : "UNKNOWN";
 }
 
 int main(void) {
@@ -167,6 +160,14 @@ int main(void) {
     int active = rnnoise_test_get_active_arch();
     printf("Detected RTCD arch: %d (%s), supported_mask=0x%x, compiled_mask=0x%x\n",
            detected, arch_name(detected), supported_mask, compiled_mask);
+
+#ifdef RNN_HAVE_DOTPROD
+    int dotprod = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+    if (compiled_mask != 3u || supported_mask != (dotprod ? 3u : 1u) || detected != dotprod) {
+        fprintf(stderr, "[FAIL] ARM dispatch disagrees with HWCAP_ASIMDDP=%d\n", dotprod);
+        return 1;
+    }
+#endif
 
     if (detected != active) {
         fprintf(stderr, "[FAIL] active arch (%d) != detected arch (%d) in AUTO mode\n",
