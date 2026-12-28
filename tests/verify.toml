@@ -1,0 +1,103 @@
+# Declarative binary ISA purity policy for rnnoise (consumed by simd-verify).
+
+[x86_64]
+
+[[x86_64.tu]]
+match = "nnet_avx512_vnni"
+required = true
+when_flag = "expect_avx512_vnni"
+require = ["avx", "fma", "vnni_evex", "vzeroupper"]
+forbid = ["sse42", "aes", "bmi", "vnni_vex", "avx512bw", "avx512dq", "legacy_sse"]
+require_symbols = [
+    "rnn_compute_linear_avx512_vnni",
+    "rnn_compute_activation_avx512_vnni",
+    "rnn_compute_conv2d_avx512_vnni",
+]
+
+[[x86_64.tu]]
+match = "nnet_avx_vnni"
+required = true
+when_flag = "expect_avx_vnni"
+require = ["avx", "fma", "vnni_vex", "vzeroupper"]
+forbid = ["sse42", "aes", "bmi", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "legacy_sse"]
+require_symbols = [
+    "rnn_compute_linear_avx_vnni",
+    "rnn_compute_activation_avx_vnni",
+    "rnn_compute_conv2d_avx_vnni",
+]
+
+[[x86_64.tu]]
+match = "nnet_avx2"
+required = true
+require = ["avx", "fma", "vzeroupper"]
+forbid = ["sse42", "aes", "bmi", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "legacy_sse"]
+require_symbols = [
+    "rnn_compute_linear_avx2",
+    "rnn_compute_activation_avx2",
+    "rnn_compute_conv2d_avx2",
+]
+
+[[x86_64.tu]]
+match = "pitch_avx2"
+required = true
+require = ["avx", "vzeroupper"]
+forbid = ["fma", "sse42", "aes", "bmi", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "legacy_sse"]
+require_symbols = ["rnn_pitch_xcorr_avx2"]
+
+[[x86_64.tu]]
+match = "nnet_sse4_1"
+required = true
+require = ["ssse3", "sse41"]
+forbid = ["sse42", "aes", "bmi", "avx", "fma", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "vzeroupper"]
+require_symbols = [
+    "rnn_compute_linear_sse4_1",
+    "rnn_compute_activation_sse4_1",
+    "rnn_compute_conv2d_sse4_1",
+]
+
+[[x86_64.tu]]
+match = "nnet_default"
+required = true
+forbid = ["sse3", "ssse3", "sse41", "sse42", "aes", "bmi", "avx", "fma", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "vzeroupper"]
+require_symbols = [
+    "rnn_compute_linear_c",
+    "rnn_compute_activation_c",
+    "rnn_compute_conv2d_c",
+]
+
+[[x86_64.tu]]
+match = "rtcd_x86"
+required = true
+forbid = ["sse3", "ssse3", "sse41", "sse42", "aes", "bmi", "avx", "fma", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "vzeroupper"]
+require_symbols = ["rnn_select_arch"]
+
+[[x86_64.tu]]
+match = "denoise"
+required = true
+forbid = ["sse3", "ssse3", "sse41", "sse42", "aes", "bmi", "avx", "fma", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "vzeroupper"]
+
+[[x86_64.tu]]
+default = true
+forbid = ["sse3", "ssse3", "sse41", "sse42", "aes", "bmi", "avx", "fma", "vnni_vex", "vnni_evex", "avx512f_vl", "avx512bw", "avx512dq", "avx512", "vzeroupper"]
+
+[aarch64]
+
+[[aarch64.tu]]
+match = "nnet_dotprod"
+require = ["dotprod"]
+require_symbols = ["rnn_compute_linear_dotprod"]
+
+[[aarch64.tu]]
+match = "nnet_default"
+required = true
+require = ["neon"]
+forbid = ["dotprod"]
+require_symbols = [
+    "rnn_compute_linear_c",
+    "rnn_compute_activation_c",
+    "rnn_compute_conv2d_c",
+]
+
+[[aarch64.tu]]
+default = true
+forbid = ["dotprod"]
