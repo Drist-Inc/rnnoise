@@ -2,7 +2,7 @@
 """Layer 3: Binary ISA purity, RTCD symbol completeness, and K-hash checker for librnnoise.a.
 
 Thin project adapter over the unified `simd_verify` package (auto-falls back to the
-vendored zero-dependency copy in `tests/_vendor/simd_verify`).
+vendored zero-dependency copy in `tests/_vendor/simd-verify/src/simd_verify`).
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import pathlib
 import sys
 
 TESTS_DIR = pathlib.Path(__file__).resolve().parent
-VENDOR_DIR = TESTS_DIR / "_vendor"
+VENDOR_DIR = TESTS_DIR / "_vendor" / "simd-verify" / "src"
 if str(VENDOR_DIR) not in sys.path:
     sys.path.append(str(VENDOR_DIR))
 
